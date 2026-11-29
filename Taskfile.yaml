@@ -1,0 +1,88 @@
+version: "3"
+
+vars:
+  GO_VERSION: "1.25"
+  GOLANGCI_LINT_VERSION: "v2.15.0"
+  GOLANG_GOOSE_VERSION: "v3.24.3"
+  AIR_VERSION: "v1.62.0"
+  GO_FUMPT_VERSION: "v0.8.0"
+  GO_MOCKERY_VERSION: "v3.9.1"
+
+  FOLDER_PG: "migrations/pg"
+  DB_CONN_DEV: "host=localhost user=postgres password=postgres port=5435 dbname=saver sslmode=disable"
+  MIGRATION_NAME: "new_migration"
+
+  BIN_DIR: "{{.ROOT_DIR}}/bin"
+  GO_FUMPT: "{{.BIN_DIR}}/gofumpt{{exeExt}}"
+  AIR: "{{.BIN_DIR}}/air{{exeExt}}"
+  GOLANGCI_LINT: "{{.BIN_DIR}}/golangci-lint{{exeExt}}"
+  GOLANG_GOOSE: "{{.BIN_DIR}}/goose{{exeExt}}"
+  MOCKERY: "{{.BIN_DIR}}/mockery{{exeExt}}"
+
+tasks:
+  install-deps:
+    desc: "Install golangci-lint and goose"
+    cmds:
+      # GOPROXY: часть зависимостей golangci-lint удалена с GitHub (напр. tdakkota/asciicheck), берём из кэша proxy.golang.org
+      - GOPROXY=https://proxy.golang.org,direct GOBIN={{.BIN_DIR}} go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@{{.GOLANGCI_LINT_VERSION}}
+      - GOBIN={{.BIN_DIR}} go install github.com/pressly/goose/v3/cmd/goose@{{.GOLANG_GOOSE_VERSION}}
+      - GOBIN={{.BIN_DIR}} go install github.com/air-verse/air@{{.AIR_VERSION}}
+      - GOBIN={{.BIN_DIR}} go install mvdan.cc/gofumpt@{{.GO_FUMPT_VERSION}}
+      - GOBIN={{.BIN_DIR}} go install  github.com/vektra/mockery/v3@{{.GO_MOCKERY_VERSION}}
+    status:
+      - test -f '{{.GOLANGCI_LINT}}'
+      - test -f '{{.GOLANG_GOOSE}}'
+      - test -f '{{.AIR}}'
+      - test -f '{{.GO_FUMPT}}'
+      - test -f '{{.MOCKERY}}'
+  lints:
+    desc: "golangci-lint: only lines changed since HEAD (also runs in pre-commit hook)"
+    deps: [install-deps]
+    silent: false
+    cmds:
+      # --new-from-rev: в репо-слое есть старые нарушения depguard/forbidigo,
+      # без флага линтер падал бы на каждом коммите.
+      - '"{{.GOLANGCI_LINT}}" run ./... --config=.golangci.yaml --new-from-rev=HEAD'
+  mockery:
+    desc: "generate test files for interface"
+    deps: [install-deps]
+    cmds:
+      - '"{{.MOCKERY}}"'
+  hooks:
+    desc: "enable git hooks from .githooks (mockery + golangci-lint before commit)"
+    cmds:
+      - git config core.hooksPath .githooks
+  format:
+    desc: "formatting all go files"
+    deps: [install-deps]
+    cmds:
+      - '"{{.GO_FUMPT}}" -l -w .'
+  generate-swagger:
+    desc: "Copy swagger file from proto dependency"
+    cmds:
+      - bash scripts/generate-swagger.sh
+  air:
+    desc: "Start project with air"
+    deps: [install-deps, generate-swagger]
+    cmds:
+      - "{{.AIR}}"
+  build:
+    desc: "build App"
+    cmds:
+      - "go build -o ./bin/main ./cmd/main/main.go"
+  auth:
+    desc: "build App"
+    cmds:
+      - "go build -o ./bin/auth ./cmd/auth/main.go"
+  test:
+    desc: "Start all tests"
+    cmds:
+      - "go test ./..."
+  swag:
+    desc: "generate swagger doc"
+    cmds:
+      - "swag init -g cmd/main/main.go"
+  pprof-graph:
+    desc: ""
+    cmds:
+      - "go tool pprof -http=:8081 http://localhost:8080/debug/pprof/profile?seconds=30"

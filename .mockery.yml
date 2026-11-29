@@ -1,0 +1,76 @@
+all: false
+dir: '{{.InterfaceDir}}'
+filename: mocks_test.go
+force-file-write: true
+formatter: goimports
+formatter-options:
+  goimports:
+    all-errors: false
+    comments: true
+    format-only: true
+    fragment: false
+    local-prefix: ""
+    tab-indent: true
+    tab-width: 8
+generate: true
+include-auto-generated: false
+log-level: info
+structname: '{{.Mock}}{{.InterfaceName}}'
+pkgname: '{{.SrcPackageName}}'
+recursive: false
+resolve-internal-aliases: false
+require-template-schema-exists: true
+template: testify
+template-schema: '{{.Template}}.schema.json'
+packages:
+  gitlab.grandline.com/saemgushov/gateway/internal/feature/auth:
+    config:
+      dir: "{{.InterfaceDir}}/tests"
+      pkgname: tests
+    interfaces:
+      UserProvider:
+      AuthHandler:
+  gitlab.grandline.com/saemgushov/gateway/internal/feature/abonent:
+    config:
+      dir: "{{.InterfaceDir}}/tests"
+      pkgname: tests
+    interfaces:
+      AbonentServiceImpl:
+  gitlab.grandline.com/saemgushov/gateway/internal/feature/chats:
+    config:
+      dir: "{{.InterfaceDir}}/tests"
+      pkgname: tests
+    interfaces:
+      ChatsService:
+      UserGetter:
+  gitlab.grandline.com/saemgushov/gateway/internal/feature/admin:
+    config:
+      dir: "{{.InterfaceDir}}/tests"
+      pkgname: tests
+    interfaces:
+      AdminService:
+      UserGetter:
+  gitlab.grandline.com/saemgushov/gateway/internal/feature/analyticscolumnsettings:
+    config:
+      dir: "{{.InterfaceDir}}/tests"
+      pkgname: tests
+    interfaces:
+      ColumnSettingsService:
+  gitlab.grandline.com/saemgushov/gateway/internal/feature/analyticsfilterpreset:
+    config:
+      dir: "{{.InterfaceDir}}/tests"
+      pkgname: tests
+    interfaces:
+      FilterPresetService:
+  gitlab.grandline.com/saemgushov/gateway/internal/feature/calls:
+    config:
+      dir: "{{.InterfaceDir}}/tests"
+      pkgname: tests
+    interfaces:
+      CallHandler:
+      AuthService:
+      PromptService:
+      DepartmentService:
+      LanguageModelService:
+      TranscriptionQuality:
+
