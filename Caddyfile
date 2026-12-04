@@ -1,0 +1,10 @@
+# HTTPS для админки. 443 занят Xray (REALITY), поэтому порт отдельный.
+# Сертификат Let's Encrypt — через HTTP-01 на порту 80; TLS-ALPN выключен, его 443 у Xray.
+{$ADMIN_DOMAIN}:{$ADMIN_PORT:8443} {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+	reverse_proxy vpn:8080
+}
