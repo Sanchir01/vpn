@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -20,7 +21,7 @@ type UserRepo struct{ db *pgxpool.Pool }
 func NewUserRepo(db *pgxpool.Pool) *UserRepo { return &UserRepo{db: db} }
 
 const userSelect = `
-	SELECT u.id, u.name, u.enabled, u.created_at,
+	SELECT u.id, u.name, u.enabled, u.created_at, u.last_seen_at,
 	       p.id, p.public_key, p.private_key, p.preshared_key, p.address,
 	       v.uuid
 	FROM users u
@@ -91,6 +92,24 @@ func (r *UserRepo) List(ctx context.Context) ([]user.User, error) {
 	return us, nil
 }
 
+// TouchLastSeen обновляет last_seen_at одним запросом; более старое время не затирает новое.
+func (r *UserRepo) TouchLastSeen(ctx context.Context, seen map[uuid.UUID]time.Time) error {
+	ids := make([]uuid.UUID, 0, len(seen))
+	times := make([]time.Time, 0, len(seen))
+	for id, t := range seen {
+		ids = append(ids, id)
+		times = append(times, t)
+	}
+	_, err := r.db.Exec(ctx, `
+		UPDATE users u SET last_seen_at = v.t
+		FROM unnest($1::uuid[], $2::timestamptz[]) AS v(id, t)
+		WHERE u.id = v.id AND (u.last_seen_at IS NULL OR u.last_seen_at < v.t)`, ids, times)
+	if err != nil {
+		return fmt.Errorf("pg: touch last seen: %w", err)
+	}
+	return nil
+}
+
 func (r *UserRepo) UsedAddresses(ctx context.Context) ([]netip.Addr, error) {
 	rows, err := r.db.Query(ctx, `SELECT address FROM peers`)
 	if err != nil {
@@ -140,7 +159,7 @@ func scanUser(row pgx.CollectableRow) (user.User, error) {
 		peerID, vlessID     uuid.NullUUID
 		pub, priv, psk, adr *string
 	)
-	if err := row.Scan(&u.ID, &u.Name, &u.Enabled, &u.CreatedAt,
+	if err := row.Scan(&u.ID, &u.Name, &u.Enabled, &u.CreatedAt, &u.LastSeen,
 		&peerID, &pub, &priv, &psk, &adr, &vlessID); err != nil {
 		return u, err
 	}

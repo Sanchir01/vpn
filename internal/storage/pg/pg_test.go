@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -152,6 +153,24 @@ func TestUserRepoAndIdentities(t *testing.T) {
 	used, err := repo.UsedAddresses(ctx)
 	if err != nil || len(used) != 1 {
 		t.Fatalf("used: %v %v", err, used)
+	}
+
+	// last_seen_at: сначала NULL, двигается только вперёд, неизвестные id не мешают.
+	if got.LastSeen != nil {
+		t.Fatalf("last seen before activity: %v", got.LastSeen)
+	}
+	seen := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := repo.TouchLastSeen(ctx, map[uuid.UUID]time.Time{both.ID: seen, uuid.New(): seen}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.TouchLastSeen(ctx, map[uuid.UUID]time.Time{both.ID: seen.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.Get(ctx, both.ID); got.LastSeen == nil || !got.LastSeen.Equal(seen) {
+		t.Fatalf("last seen = %v, want %v", got.LastSeen, seen)
+	}
+	if got, _ := repo.Get(ctx, vlessOnly.ID); got.LastSeen != nil {
+		t.Fatalf("last seen of untouched user = %v", got.LastSeen)
 	}
 
 	if err := repo.SetEnabled(ctx, both.ID, false); err != nil {

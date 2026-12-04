@@ -35,6 +35,7 @@ type User struct {
 	Name      string
 	Enabled   bool
 	CreatedAt time.Time
+	LastSeen  *time.Time   // последнее использование VPN; nil — ещё ни разу
 	AWG       *AWGPeer     // nil — у пользователя нет AWG
 	VLESS     *VLESSClient // nil — у пользователя нет VLESS
 }

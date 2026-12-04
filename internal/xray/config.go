@@ -157,16 +157,29 @@ type LinkParams struct {
 	Port        int
 	PublicKey   string // Identity.PublicKey()
 	ShortID     string
-	SNI         string // один из ServerNames
-	Fingerprint string // uTLS-отпечаток клиента: chrome, firefox, safari...
+	SNIs        []string // ServerNames: по ссылке на каждый, клиент пробует их по очереди
+	Fingerprint string   // uTLS-отпечаток клиента: chrome, firefox, safari...
 }
 
-// Link возвращает ссылку для импорта в клиент (v2rayN, Hiddify, AmneziaVPN, v2rayNG, Streisand).
-func (p LinkParams) Link(uuid, name string) string {
+// Links возвращает ссылки для импорта в клиент (v2rayN, Hiddify, AmneziaVPN, v2rayNG, Streisand),
+// по одной на каждый SNI: если провайдер режет один, клиент возьмёт следующий.
+func (p LinkParams) Links(uuid, name string) []string {
+	links := make([]string, len(p.SNIs))
+	for i, sni := range p.SNIs {
+		tag := name
+		if i > 0 {
+			tag += " · " + sni
+		}
+		links[i] = p.link(uuid, tag, sni)
+	}
+	return links
+}
+
+func (p LinkParams) link(uuid, name, sni string) string {
 	q := "encryption=none" +
 		"&flow=" + Flow +
 		"&security=reality" +
-		"&sni=" + url.QueryEscape(p.SNI) +
+		"&sni=" + url.QueryEscape(sni) +
 		"&fp=" + url.QueryEscape(p.Fingerprint) +
 		"&pbk=" + url.QueryEscape(p.PublicKey) +
 		"&sid=" + url.QueryEscape(p.ShortID) +

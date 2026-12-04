@@ -21,7 +21,7 @@
   #msg.err { color: #d33; }
   dialog { max-width: 440px; width: calc(100% - 32px); box-sizing: border-box; }
   dialog img { display: block; width: 100%; max-width: 320px; margin: 12px auto; }
-  dialog input { width: 100%; box-sizing: border-box; margin-bottom: 12px; }
+  dialog textarea { width: 100%; box-sizing: border-box; margin-bottom: 12px; resize: vertical; font: 12px monospace; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -50,9 +50,9 @@
 <dialog id="dlg" aria-labelledby="dlgTitle">
   <strong id="dlgTitle"></strong>
   <img id="qr" alt="QR-код">
-  <input id="link" readonly aria-label="Ссылка vless">
+  <textarea id="link" rows="4" readonly aria-label="Ссылки vless, по одной на строку"></textarea>
   <div class="actions">
-    <button id="copy">Скопировать ссылку</button>
+    <button id="copy">Скопировать ссылки</button>
     <button id="close">Закрыть</button>
   </div>
 </dialog>
@@ -117,10 +117,24 @@ function button(text, fn) {
 
 const mb = (n) => (n / 1048576).toFixed(1) + ' МБ';
 
+// «5 минут назад». Handshake AWG обновляется раз в ~2 мин, сервер пишет время раз в минуту,
+// поэтому свежее 4 минут — «в сети».
+function lastSeen(iso) {
+  if (!iso) return 'ещё не подключался';
+  const t = new Date(iso);
+  const min = Math.floor((Date.now() - t) / 60000);
+  if (min < 4) return 'в сети';
+  const ago = new Intl.RelativeTimeFormat('ru', { numeric: 'auto' });
+  const when = min < 60 ? ago.format(-min, 'minute') : min < 1440 ? ago.format(-Math.floor(min / 60), 'hour') : ago.format(-Math.floor(min / 1440), 'day');
+  return `был в сети ${when}`;
+}
+
 function row(u) {
   const li = el('li', '', u.enabled ? '' : 'off');
   const protocols = [u.vless && 'VLESS', u.awg && 'AmneziaWG ' + u.awg.address].filter(Boolean).join(' · ');
-  const meta = el('div', `${u.enabled ? 'Включён' : 'Отключён'} · ${protocols} · ${new Date(u.created_at).toLocaleString('ru')}`, 'meta');
+  const meta = el('div', `${u.enabled ? 'Включён' : 'Отключён'} · ${protocols} · создан ${new Date(u.created_at).toLocaleString('ru')}`, 'meta');
+  const seen = el('div', lastSeen(u.last_seen_at), 'meta');
+  if (u.last_seen_at) seen.title = new Date(u.last_seen_at).toLocaleString('ru');
   const stats = el('div', '', 'meta');
   const actions = el('div', '', 'actions');
 
@@ -144,7 +158,7 @@ function row(u) {
       await load();
     }),
   );
-  li.append(el('strong', u.name, 'name'), meta, actions, stats);
+  li.append(el('strong', u.name, 'name'), meta, seen, actions, stats);
   return li;
 }
 
@@ -161,9 +175,9 @@ async function showLink(u) {
     api(`/${u.id}/vless?format=qr`).then((r) => r.blob()),
   ]);
   $('dlgTitle').textContent = u.name;
-  $('link').value = link.link;
+  $('link').value = (link.links || [link.link]).join('\n'); // QR — только первая
   $('qr').src = URL.createObjectURL(png);
-  $('copy').textContent = 'Скопировать ссылку';
+  $('copy').textContent = 'Скопировать ссылки';
   $('dlg').showModal();
 }
 

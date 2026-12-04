@@ -69,11 +69,11 @@ func (f *fakeSvc) AWGConfig(ctx context.Context, id uuid.UUID) (string, error) {
 	return "[Interface]\n", nil
 }
 
-func (f *fakeSvc) VLESSLink(ctx context.Context, id uuid.UUID) (string, error) {
+func (f *fakeSvc) VLESSLinks(ctx context.Context, id uuid.UUID) ([]string, error) {
 	if _, err := f.Get(ctx, id); err != nil {
-		return "", err
+		return nil, err
 	}
-	return "vless://x@h:443", nil
+	return []string{"vless://x@h:443", "vless://y@h:443"}, nil
 }
 
 func (f *fakeSvc) Stats(context.Context, uuid.UUID) (user.Stats, error) {

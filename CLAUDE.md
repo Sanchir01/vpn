@@ -62,7 +62,12 @@ The data flows in this order: config → Postgres (identities + users) → AWG e
   - **Users added through the API live only in Xray's memory.** `Watch` polls uptime and calls `user.Service.SyncVLESS` after every (re)start.
   - The `xray_test.go` tests start a real Xray core in-process from the generated config.
 - **`internal/feature/user`**: the domain model (`User` with optional `AWG` and `VLESS`) and `Service`, which keeps the DB, the tunnel and Xray consistent. Its mutex serializes IP allocation and runtime changes against resyncs. The Xray email for a user is the user ID. An unavailable Xray does not fail requests, because `Watch` reloads users later.
-- **`internal/httpserver`**: `/healthz` and the admin page `/` (embedded `admin.html`, no secrets; it calls the API with a token the admin enters) are open; `/api/v1/users...` requires `Authorization: Bearer <HTTP_TOKEN>`. Endpoints: create/list/get/`PATCH {enabled}`/delete, `/awg` (`.conf`), `/vless` (`{"link"}`), `/stats`, and `?format=qr` for a PNG QR code.
+  - `TrackActivity` (started in `main`, once a minute) writes `users.last_seen_at`: AWG from the peer's last handshake, VLESS from traffic growth since the previous poll, because Xray does not report connection times. `TouchLastSeen` only moves the time forward. The admin page shows it as "был в сети N минут назад".
+- **`internal/httpserver`**: `/healthz` and the admin page `/` (embedded `admin.html`, no secrets; it calls the API with a token the admin enters) are open; `/api/v1/users...` requires `Authorization: Bearer <HTTP_TOKEN>`. Endpoints: create/list/get/`PATCH {enabled}`/delete, `/awg` (`.conf`), `/vless` (`{"link", "links"}`: one link per REALITY SNI in `XRAY_REALITY_SERVER_NAMES`; all SNIs must be served by the single `XRAY_REALITY_TARGET`), `/stats`, and `?format=qr` for a PNG QR code.
+
+### Personal client (AegisVPN)
+
+The owner has a personal desktop client for this server, AegisVPN-GUI, in a separate repo at `E:\projects\front\AegisVPN-GUI` (Electron). It consumes the `.conf` files and `vless://` links that this API issues. When a protocol "doesn't work", check whether the fault is on the client side before changing the server.
 
 ### Dev mode on Windows/macOS
 

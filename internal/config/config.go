@@ -33,7 +33,8 @@ type Xray struct {
 	// RealityTarget — настоящий иностранный сайт с TLS 1.3 и HTTP/2, под который маскируемся.
 	// Лучше в той же сети/регионе, что и сервер; не Cloudflare и не заблокированный.
 	RealityTarget string `yaml:"reality_target" env:"XRAY_REALITY_TARGET" env-default:"www.microsoft.com:443"`
-	// RealityServerNames — допустимые SNI; пусто — хост из RealityTarget. Первый попадает в ссылки.
+	// RealityServerNames — допустимые SNI; пусто — хост из RealityTarget. На каждый выдаётся своя ссылка,
+	// и все они должны обслуживаться сайтом RealityTarget (например, поддомены одного сервиса).
 	RealityServerNames []string `yaml:"reality_server_names" env:"XRAY_REALITY_SERVER_NAMES" env-separator:","`
 	// Endpoint — host:port в vless://-ссылках; пусто — хост из AWG_ENDPOINT и Port.
 	Endpoint    string `yaml:"endpoint" env:"XRAY_ENDPOINT"`

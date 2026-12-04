@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -94,6 +95,89 @@ func (r *memRepo) Delete(_ context.Context, id uuid.UUID) error {
 	return nil
 }
 
+func (r *memRepo) TouchLastSeen(_ context.Context, seen map[uuid.UUID]time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, t := range seen {
+		if u, ok := r.users[id]; ok && (u.LastSeen == nil || u.LastSeen.Before(t)) {
+			u.LastSeen = &t
+			r.users[id] = u
+		}
+	}
+	return nil
+}
+
+// statsTunnel и statsProxy отдают заданную статистику.
+type statsTunnel struct {
+	*awg.NoopTunnel
+	st map[awg.Key]awg.PeerStats
+}
+
+func (t statsTunnel) Stats() (map[awg.Key]awg.PeerStats, error) { return t.st, nil }
+
+type statsProxy struct {
+	*xray.NoopProxy
+	st  map[string]xray.Traffic
+	err error
+}
+
+func (p *statsProxy) Stats(context.Context) (map[string]xray.Traffic, error) { return p.st, p.err }
+
+func TestTrackActivity(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	both, err := f.svc.Create(ctx, CreateInput{Name: "both"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle, err := f.svc.Create(ctx, CreateInput{Name: "idle", Protocols: []Protocol{VLESS}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	proxy := &statsProxy{NoopProxy: f.proxy, st: map[string]xray.Traffic{
+		both.xrayEmail(): {Uplink: 10}, idle.xrayEmail(): {Uplink: 5},
+	}}
+	f.svc.d.Tunnel = statsTunnel{NoopTunnel: f.tunnel, st: map[awg.Key]awg.PeerStats{both.AWG.PublicKey: {LastHandshake: hs}}}
+	f.svc.d.Proxy = proxy
+	lastSeen := func(id uuid.UUID) *time.Time { u, _ := f.repo.Get(ctx, id); return u.LastSeen }
+
+	prev := map[string]int64{}
+	t1 := hs.Add(time.Hour)
+	if err := f.svc.trackOnce(ctx, prev, t1); err != nil {
+		t.Fatal(err)
+	}
+	// AWG — сразу по handshake; VLESS при первом наблюдении только запоминается.
+	if got := lastSeen(both.ID); got == nil || !got.Equal(hs) {
+		t.Fatalf("both after 1st = %v, want handshake %v", got, hs)
+	}
+	if got := lastSeen(idle.ID); got != nil {
+		t.Fatalf("idle after 1st = %v, want nil", got)
+	}
+
+	// Трафик both вырос — время проверки; idle не изменился — пусто. Xray лёг — AWG всё равно учитывается.
+	proxy.st[both.xrayEmail()] = xray.Traffic{Uplink: 10, Downlink: 7}
+	t2 := t1.Add(time.Minute)
+	if err := f.svc.trackOnce(ctx, prev, t2); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastSeen(both.ID); got == nil || !got.Equal(t2) {
+		t.Fatalf("both after traffic = %v, want %v", got, t2)
+	}
+	if got := lastSeen(idle.ID); got != nil {
+		t.Fatalf("idle without traffic = %v, want nil", got)
+	}
+
+	// Старый handshake не откатывает время назад.
+	proxy.err = xray.ErrUnavailable
+	if err := f.svc.trackOnce(ctx, prev, t2.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastSeen(both.ID); got == nil || !got.Equal(t2) {
+		t.Fatalf("both moved back to %v", got)
+	}
+}
+
 // downProxy имитирует лежащий Xray.
 type downProxy struct{ *xray.NoopProxy }
 
@@ -122,7 +206,7 @@ func newFixture(t *testing.T) fixture {
 	f.svc = NewService(Deps{
 		Repo: f.repo, Tunnel: f.tunnel, Proxy: f.proxy, Pool: pool,
 		AWG:   AWGProfile{Obfuscation: obf, Endpoint: "203.0.113.7:51820", AllowedIPs: []string{"0.0.0.0/0"}},
-		VLESS: xray.LinkParams{Host: "203.0.113.7", Port: 443, PublicKey: "PBK", ShortID: "ab", SNI: "www.microsoft.com", Fingerprint: "chrome"},
+		VLESS: xray.LinkParams{Host: "203.0.113.7", Port: 443, PublicKey: "PBK", ShortID: "ab", SNIs: []string{"www.microsoft.com", "www.xbox.com"}, Fingerprint: "chrome"},
 		Log:   slog.New(slog.DiscardHandler),
 	})
 	return f
@@ -157,9 +241,10 @@ func TestCreateBothProtocols(t *testing.T) {
 	if err != nil || !strings.Contains(conf, "Address = 10.8.0.2/32") || !strings.Contains(conf, "Endpoint = 203.0.113.7:51820") {
 		t.Fatalf("awg config: %v\n%s", err, conf)
 	}
-	link, err := f.svc.VLESSLink(ctx, u.ID)
-	if err != nil || !strings.HasPrefix(link, "vless://"+u.VLESS.UUID.String()+"@203.0.113.7:443?") {
-		t.Fatalf("vless link: %v %s", err, link)
+	links, err := f.svc.VLESSLinks(ctx, u.ID)
+	if err != nil || len(links) != 2 || !strings.HasPrefix(links[0], "vless://"+u.VLESS.UUID.String()+"@203.0.113.7:443?") ||
+		!strings.Contains(links[0], "sni=www.microsoft.com") || !strings.Contains(links[1], "sni=www.xbox.com") {
+		t.Fatalf("vless links: %v %v", err, links)
 	}
 }
 

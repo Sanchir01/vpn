@@ -28,7 +28,7 @@ type UserService interface {
 	SetEnabled(ctx context.Context, id uuid.UUID, enabled bool) (user.User, error)
 	Delete(ctx context.Context, id uuid.UUID) error
 	AWGConfig(ctx context.Context, id uuid.UUID) (string, error)
-	VLESSLink(ctx context.Context, id uuid.UUID) (string, error)
+	VLESSLinks(ctx context.Context, id uuid.UUID) ([]string, error)
 	Stats(ctx context.Context, id uuid.UUID) (user.Stats, error)
 }
 
@@ -74,12 +74,13 @@ func adminPage(w http.ResponseWriter, _ *http.Request) {
 // --- DTO ---
 
 type userDTO struct {
-	ID        uuid.UUID `json:"id"`
-	Name      string    `json:"name"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
-	AWG       *awgDTO   `json:"awg"`
-	VLESS     *vlessDTO `json:"vless"`
+	ID        uuid.UUID  `json:"id"`
+	Name      string     `json:"name"`
+	Enabled   bool       `json:"enabled"`
+	CreatedAt time.Time  `json:"created_at"`
+	LastSeen  *time.Time `json:"last_seen_at"` // null — ещё не подключался
+	AWG       *awgDTO    `json:"awg"`
+	VLESS     *vlessDTO  `json:"vless"`
 }
 
 type awgDTO struct {
@@ -92,7 +93,7 @@ type vlessDTO struct {
 }
 
 func toDTO(u user.User) userDTO {
-	d := userDTO{ID: u.ID, Name: u.Name, Enabled: u.Enabled, CreatedAt: u.CreatedAt}
+	d := userDTO{ID: u.ID, Name: u.Name, Enabled: u.Enabled, CreatedAt: u.CreatedAt, LastSeen: u.LastSeen}
 	if u.AWG != nil {
 		d.AWG = &awgDTO{Address: u.AWG.Address.String(), PublicKey: u.AWG.PublicKey.String()}
 	}
@@ -215,22 +216,23 @@ func (h *handler) awgConfig(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(conf))
 }
 
-// vlessLink отдаёт {"link": "vless://..."}; ?format=qr — PNG с QR-кодом.
+// vlessLink отдаёт {"link": первая, "links": [по одной на SNI]}; ?format=qr — PNG с QR первой.
+// "link" оставлен для клиентов, которые знают только одну ссылку.
 func (h *handler) vlessLink(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
 		return
 	}
-	link, err := h.svc.VLESSLink(r.Context(), id)
+	links, err := h.svc.VLESSLinks(r.Context(), id)
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
 	if r.URL.Query().Get("format") == "qr" {
-		h.writeQR(w, link)
+		h.writeQR(w, links[0])
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"link": link})
+	writeJSON(w, http.StatusOK, map[string]any{"link": links[0], "links": links})
 }
 
 func (h *handler) stats(w http.ResponseWriter, r *http.Request) {

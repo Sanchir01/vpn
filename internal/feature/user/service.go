@@ -32,6 +32,8 @@ type Repo interface {
 	UsedAddresses(ctx context.Context) ([]netip.Addr, error)
 	SetEnabled(ctx context.Context, id uuid.UUID, enabled bool) error
 	Delete(ctx context.Context, id uuid.UUID) error
+	// TouchLastSeen сдвигает last_seen вперёд (назад — никогда).
+	TouchLastSeen(ctx context.Context, seen map[uuid.UUID]time.Time) error
 }
 
 // AWGProfile — общая для всех клиентов часть AWG-конфига.
@@ -214,16 +216,16 @@ func (s *Service) AWGConfig(ctx context.Context, id uuid.UUID) (string, error) {
 	}.Render(), nil
 }
 
-// VLESSLink — vless://-ссылка для импорта в клиент.
-func (s *Service) VLESSLink(ctx context.Context, id uuid.UUID) (string, error) {
+// VLESSLinks — vless://-ссылки для импорта в клиент, по одной на каждый SNI.
+func (s *Service) VLESSLinks(ctx context.Context, id uuid.UUID) ([]string, error) {
 	u, err := s.d.Repo.Get(ctx, id)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if u.VLESS == nil {
-		return "", fmt.Errorf("%w: vless", ErrNoProtocol)
+		return nil, fmt.Errorf("%w: vless", ErrNoProtocol)
 	}
-	return s.d.VLESS.Link(u.VLESS.UUID.String(), u.Name), nil
+	return s.d.VLESS.Links(u.VLESS.UUID.String(), u.Name), nil
 }
 
 // Stats — живая статистика пользователя из туннеля и Xray.
@@ -256,6 +258,63 @@ func (s *Service) Stats(ctx context.Context, id uuid.UUID) (Stats, error) {
 		res.VLESS = &VLESSStats{UplinkBytes: t.Uplink, DownlinkBytes: t.Downlink}
 	}
 	return res, nil
+}
+
+// TrackActivity раз в interval записывает в БД, когда пользователи последний раз пользовались VPN.
+// AWG — по времени handshake, VLESS — по росту трафика с прошлой проверки (время подключения Xray не сообщает).
+// Блокируется до отмены ctx.
+func (s *Service) TrackActivity(ctx context.Context, interval time.Duration) {
+	prev := map[string]int64{} // email Xray → трафик на прошлой проверке
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			if err := s.trackOnce(ctx, prev, now); err != nil && ctx.Err() == nil {
+				s.d.Log.Warn("учёт активности пользователей", "err", err)
+			}
+		}
+	}
+}
+
+func (s *Service) trackOnce(ctx context.Context, prev map[string]int64, now time.Time) error {
+	list, err := s.d.Repo.List(ctx)
+	if err != nil {
+		return err
+	}
+	seen := map[uuid.UUID]time.Time{}
+	if awgStats, err := s.d.Tunnel.Stats(); err == nil {
+		for _, u := range list {
+			if u.AWG != nil {
+				if hs := awgStats[u.AWG.PublicKey].LastHandshake; !hs.IsZero() {
+					seen[u.ID] = hs
+				}
+			}
+		}
+	} else {
+		s.d.Log.Warn("статистика AWG", "err", err)
+	}
+	// Лежащий Xray не мешает учёту AWG.
+	if vlessStats, err := s.d.Proxy.Stats(ctx); err == nil {
+		for _, u := range list {
+			if u.VLESS == nil {
+				continue
+			}
+			t := vlessStats[u.xrayEmail()]
+			total := t.Uplink + t.Downlink
+			// Первое наблюдение — только запоминаем; меньше прошлого — Xray перезапустился.
+			if old, ok := prev[u.xrayEmail()]; ok && total > old {
+				seen[u.ID] = now
+			}
+			prev[u.xrayEmail()] = total
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	return s.d.Repo.TouchLastSeen(ctx, seen)
 }
 
 // SyncAWG загружает всех включённых пользователей в туннель (он пустой после старта).

@@ -113,6 +113,8 @@ func run() error {
 		return err
 	}
 
+	bg.Go(func() { svc.TrackActivity(ctx, time.Minute) })
+
 	srv := &http.Server{
 		Addr:              cfg.HTTP.Addr,
 		Handler:           httpserver.New(svc, cfg.HTTP.Token, log),
@@ -255,7 +257,7 @@ func newUserService(
 			Port:        port,
 			PublicKey:   xrayID.PublicKey(),
 			ShortID:     xrayID.ShortID,
-			SNI:         cfg.XrayServerNames()[0],
+			SNIs:        cfg.XrayServerNames(),
 			Fingerprint: cfg.Xray.Fingerprint,
 		},
 		DefaultProtocols: defaults,

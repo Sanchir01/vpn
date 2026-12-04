@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,8 +54,12 @@ func TestIdentity(t *testing.T) {
 }
 
 func TestLink(t *testing.T) {
-	p := LinkParams{Host: "203.0.113.7", Port: 443, PublicKey: "PBK", ShortID: "0123", SNI: "www.microsoft.com", Fingerprint: "chrome"}
-	link := p.Link("11111111-2222-3333-4444-555555555555", "Вася phone")
+	p := LinkParams{Host: "203.0.113.7", Port: 443, PublicKey: "PBK", ShortID: "0123", SNIs: []string{"www.microsoft.com", "www.xbox.com"}, Fingerprint: "chrome"}
+	links := p.Links("11111111-2222-3333-4444-555555555555", "Вася phone")
+	if len(links) != 2 || !strings.Contains(links[1], "sni=www.xbox.com") || !strings.HasSuffix(links[1], "#"+url.PathEscape("Вася phone · www.xbox.com")) {
+		t.Fatalf("links = %v", links)
+	}
+	link := links[0]
 
 	u, err := url.Parse(link)
 	if err != nil {
@@ -78,7 +83,7 @@ func TestLink(t *testing.T) {
 
 	// IPv6-адрес должен быть в скобках.
 	p.Host = "2001:db8::1"
-	if u, _ := url.Parse(p.Link("x", "n")); u.Host != "[2001:db8::1]:443" {
+	if u, _ := url.Parse(p.Links("x", "n")[0]); u.Host != "[2001:db8::1]:443" {
 		t.Fatalf("ipv6 host = %q", u.Host)
 	}
 }
