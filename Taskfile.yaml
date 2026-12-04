@@ -1,5 +1,8 @@
 version: "3"
 
+# .env необязателен; переменные окружения имеют приоритет над ним.
+dotenv: [".env"]
+
 vars:
   GO_VERSION: "1.25"
   GOLANGCI_LINT_VERSION: "v2.15.0"
@@ -9,7 +12,13 @@ vars:
   GO_MOCKERY_VERSION: "v3.9.1"
 
   FOLDER_PG: "migrations/pg"
-  DB_CONN_DEV: "host=localhost user=postgres password=postgres port=5435 dbname=saver sslmode=disable"
+  # Те же переменные читает docker-compose.yaml, дефолты совпадают.
+  POSTGRES_HOST: '{{.POSTGRES_HOST | default "localhost"}}'
+  POSTGRES_PORT: '{{.POSTGRES_PORT | default "5435"}}'
+  POSTGRES_USER: '{{.POSTGRES_USER | default "postgres"}}'
+  POSTGRES_PASSWORD: '{{.POSTGRES_PASSWORD | default "postgres"}}'
+  POSTGRES_DB: '{{.POSTGRES_DB | default "vpn"}}'
+  DB_CONN_DEV: "host={{.POSTGRES_HOST}} user={{.POSTGRES_USER}} password={{.POSTGRES_PASSWORD}} port={{.POSTGRES_PORT}} dbname={{.POSTGRES_DB}} sslmode=disable"
   MIGRATION_NAME: "new_migration"
 
   BIN_DIR: "{{.ROOT_DIR}}/bin"
@@ -18,6 +27,7 @@ vars:
   GOLANGCI_LINT: "{{.BIN_DIR}}/golangci-lint{{exeExt}}"
   GOLANG_GOOSE: "{{.BIN_DIR}}/goose{{exeExt}}"
   MOCKERY: "{{.BIN_DIR}}/mockery{{exeExt}}"
+  XRAY: "{{.BIN_DIR}}/xray{{exeExt}}"
 
 tasks:
   install-deps:
@@ -35,6 +45,46 @@ tasks:
       - test -f '{{.AIR}}'
       - test -f '{{.GO_FUMPT}}'
       - test -f '{{.MOCKERY}}'
+  run:
+    desc: "Run the server with variables from .env (copy .env.example first)"
+    deps: [install-xray]
+    cmds:
+      - go run ./cmd/main
+  install-xray:
+    desc: "Build Xray from source at the version pinned in go.mod into ./bin (works on Windows and Linux)"
+    cmds:
+      # Версия берётся из go.mod, чтобы gRPC API сервера и бинарника совпадали.
+      - go build -trimpath -ldflags "-s -w" -o '{{.XRAY}}' github.com/xtls/xray-core/main
+    status:
+      - test -f '{{.XRAY}}'
+  db-up:
+    desc: "Start PostgreSQL 17.5 in Docker (localhost:5435, db vpn)"
+    cmds:
+      - docker compose up -d --wait postgres
+  db-down:
+    desc: "Stop PostgreSQL (data is kept in the pgdata volume)"
+    cmds:
+      - docker compose down
+  db-reset:
+    desc: "Stop PostgreSQL and DELETE its data volume"
+    cmds:
+      - docker compose down -v
+  migrate-up:
+    desc: "Apply all pending goose migrations"
+    cmds:
+      - goose -dir {{.FOLDER_PG}} postgres "{{.DB_CONN_DEV}}" up
+  migrate-down:
+    desc: "Roll back the last goose migration"
+    cmds:
+      - goose -dir {{.FOLDER_PG}} postgres "{{.DB_CONN_DEV}}" down
+  migrate-status:
+    desc: "Show goose migration status"
+    cmds:
+      - goose -dir {{.FOLDER_PG}} postgres "{{.DB_CONN_DEV}}" status
+  migrate-create:
+    desc: "Create a new SQL migration: task migrate-create MIGRATION_NAME=add_something"
+    cmds:
+      - goose -dir {{.FOLDER_PG}} -s create {{.MIGRATION_NAME}} sql
   lints:
     desc: "golangci-lint: only lines changed since HEAD (also runs in pre-commit hook)"
     deps: [install-deps]

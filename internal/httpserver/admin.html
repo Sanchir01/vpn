@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPN — пользователи</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+  body { max-width: 900px; margin: 0 auto; padding: 24px 16px; }
+  header, form, .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  header h1 { margin: 0 auto 0 0; font-size: 22px; }
+  form { margin: 20px 0; }
+  input { flex: 1; min-width: 180px; }
+  input[type=checkbox] { flex: none; min-width: 0; }
+  input, button { font: inherit; padding: 6px 12px; }
+  ul { list-style: none; padding: 0; }
+  li { padding: 14px 0; border-top: 1px solid #8884; }
+  .off .name { opacity: .55; }
+  .meta { opacity: .75; font-size: 13px; }
+  #msg { min-height: 1.5em; }
+  #msg.err { color: #d33; }
+  dialog { max-width: 440px; width: calc(100% - 32px); box-sizing: border-box; }
+  dialog img { display: block; width: 100%; max-width: 320px; margin: 12px auto; }
+  dialog input { width: 100%; box-sizing: border-box; margin-bottom: 12px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Пользователи VPN</h1>
+  <button id="refresh" hidden>Обновить</button>
+  <button id="logout" hidden>Выйти</button>
+</header>
+
+<form id="login">
+  <input id="token" type="password" placeholder="HTTP_TOKEN" aria-label="HTTP_TOKEN" autocomplete="off" required>
+  <button>Войти</button>
+</form>
+
+<form id="create" hidden>
+  <input id="name" placeholder="Имя пользователя" aria-label="Имя пользователя" autocomplete="off" required>
+  <label><input type="checkbox" name="protocol" value="vless" checked> VLESS</label>
+  <label><input type="checkbox" name="protocol" value="awg"> AmneziaWG</label>
+  <button>Создать</button>
+</form>
+
+<div id="msg" role="status"></div>
+<ul id="users"></ul>
+
+<dialog id="dlg" aria-labelledby="dlgTitle">
+  <strong id="dlgTitle"></strong>
+  <img id="qr" alt="QR-код">
+  <input id="link" readonly aria-label="Ссылка vless">
+  <div class="actions">
+    <button id="copy">Скопировать ссылку</button>
+    <button id="close">Закрыть</button>
+  </div>
+</dialog>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem('token') || '';
+
+function msg(text, err = false) {
+  $('msg').textContent = text;
+  $('msg').className = err ? 'err' : '';
+}
+
+async function api(path = '', opts = {}) {
+  const res = await fetch('/api/v1/users' + path, { ...opts, headers: { Authorization: 'Bearer ' + token } });
+  if (res.status === 401) {
+    logout();
+    throw new Error('Неверный токен');
+  }
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Ошибка ' + res.status);
+  return res;
+}
+
+// Ошибка любого действия показывается на странице; кнопка на время запроса выключена.
+async function run(btn, fn) {
+  btn.disabled = true;
+  msg('');
+  try {
+    await fn();
+  } catch (e) {
+    msg(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function show(loggedIn) {
+  $('login').hidden = loggedIn;
+  for (const id of ['create', 'refresh', 'logout']) $(id).hidden = !loggedIn;
+}
+
+function logout() {
+  token = '';
+  sessionStorage.removeItem('token');
+  $('users').replaceChildren();
+  show(false);
+}
+
+function el(tag, text, cls = '') {
+  const e = document.createElement(tag);
+  e.textContent = text; // имена пользователей — только как текст, не HTML
+  e.className = cls;
+  return e;
+}
+
+function button(text, fn) {
+  const b = el('button', text);
+  b.onclick = () => run(b, fn);
+  return b;
+}
+
+const mb = (n) => (n / 1048576).toFixed(1) + ' МБ';
+
+function row(u) {
+  const li = el('li', '', u.enabled ? '' : 'off');
+  const protocols = [u.vless && 'VLESS', u.awg && 'AmneziaWG ' + u.awg.address].filter(Boolean).join(' · ');
+  const meta = el('div', `${u.enabled ? 'Включён' : 'Отключён'} · ${protocols} · ${new Date(u.created_at).toLocaleString('ru')}`, 'meta');
+  const stats = el('div', '', 'meta');
+  const actions = el('div', '', 'actions');
+
+  if (u.vless) actions.append(button('Ссылка и QR', () => showLink(u)));
+  if (u.awg) actions.append(button('Скачать .conf', () => downloadConf(u)));
+  actions.append(
+    button('Трафик', async () => {
+      const s = await (await api(`/${u.id}/stats`)).json();
+      stats.textContent = [
+        s.vless && `VLESS: ↓ ${mb(s.vless.downlink_bytes)}, ↑ ${mb(s.vless.uplink_bytes)}`,
+        s.awg && `AmneziaWG: ↓ ${mb(s.awg.tx_bytes)}, ↑ ${mb(s.awg.rx_bytes)}`,
+      ].filter(Boolean).join(' · ') || 'Нет данных';
+    }),
+    button(u.enabled ? 'Отключить' : 'Включить', async () => {
+      await api('/' + u.id, { method: 'PATCH', body: JSON.stringify({ enabled: !u.enabled }) });
+      await load();
+    }),
+    button('Удалить', async () => {
+      if (!confirm(`Удалить «${u.name}»? Выданные ссылки и конфиги перестанут работать.`)) return;
+      await api('/' + u.id, { method: 'DELETE' });
+      await load();
+    }),
+  );
+  li.append(el('strong', u.name, 'name'), meta, actions, stats);
+  return li;
+}
+
+async function load() {
+  const users = await (await api()).json();
+  show(true);
+  $('users').replaceChildren(...users.map(row));
+  if (!users.length) $('users').append(el('li', 'Пользователей пока нет'));
+}
+
+async function showLink(u) {
+  const [link, png] = await Promise.all([
+    api(`/${u.id}/vless`).then((r) => r.json()),
+    api(`/${u.id}/vless?format=qr`).then((r) => r.blob()),
+  ]);
+  $('dlgTitle').textContent = u.name;
+  $('link').value = link.link;
+  $('qr').src = URL.createObjectURL(png);
+  $('copy').textContent = 'Скопировать ссылку';
+  $('dlg').showModal();
+}
+
+async function downloadConf(u) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(await (await api(`/${u.id}/awg`)).blob());
+  a.download = `awg-${u.id.slice(0, 8)}.conf`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$('login').onsubmit = (e) => {
+  e.preventDefault();
+  run(e.submitter, async () => {
+    token = $('token').value.trim();
+    await load();
+    sessionStorage.setItem('token', token);
+    $('token').value = '';
+  });
+};
+$('create').onsubmit = (e) => {
+  e.preventDefault();
+  run(e.submitter, async () => {
+    const protocols = [...document.querySelectorAll('[name=protocol]:checked')].map((c) => c.value);
+    if (!protocols.length) throw new Error('Выберите хотя бы один протокол');
+    const u = await (await api('', { method: 'POST', body: JSON.stringify({ name: $('name').value.trim(), protocols }) })).json();
+    $('name').value = '';
+    await load();
+    if (u.vless) await showLink(u);
+  });
+};
+$('refresh').onclick = () => run($('refresh'), load);
+$('logout').onclick = () => { logout(); msg(''); };
+$('close').onclick = () => $('dlg').close();
+$('dlg').onclose = () => {
+  URL.revokeObjectURL($('qr').src);
+  $('qr').removeAttribute('src');
+  $('link').value = '';
+};
+$('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('link').value);
+    $('copy').textContent = 'Скопировано';
+  } catch {
+    $('link').select(); // буфер доступен только на localhost и по HTTPS
+    $('copy').textContent = 'Нажмите Ctrl+C';
+  }
+};
+
+if (token) run($('refresh'), load);
+</script>
+</body>
+</html>
