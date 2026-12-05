@@ -40,7 +40,7 @@
 <form id="create" hidden>
   <input id="name" placeholder="Имя пользователя" aria-label="Имя пользователя" autocomplete="off" required>
   <label><input type="checkbox" name="protocol" value="vless" checked> VLESS</label>
-  <label><input type="checkbox" name="protocol" value="awg"> AmneziaWG</label>
+  <label><input type="checkbox" name="protocol" value="awg"> Base</label>
   <button>Создать</button>
 </form>
 
@@ -131,7 +131,7 @@ function lastSeen(iso) {
 
 function row(u) {
   const li = el('li', '', u.enabled ? '' : 'off');
-  const protocols = [u.vless && 'VLESS', u.awg && 'AmneziaWG ' + u.awg.address].filter(Boolean).join(' · ');
+  const protocols = [u.vless && 'VLESS', u.awg && 'Base ' + u.awg.address].filter(Boolean).join(' · ');
   const meta = el('div', `${u.enabled ? 'Включён' : 'Отключён'} · ${protocols} · создан ${new Date(u.created_at).toLocaleString('ru')}`, 'meta');
   const seen = el('div', lastSeen(u.last_seen_at), 'meta');
   if (u.last_seen_at) seen.title = new Date(u.last_seen_at).toLocaleString('ru');
@@ -145,7 +145,7 @@ function row(u) {
       const s = await (await api(`/${u.id}/stats`)).json();
       stats.textContent = [
         s.vless && `VLESS: ↓ ${mb(s.vless.downlink_bytes)}, ↑ ${mb(s.vless.uplink_bytes)}`,
-        s.awg && `AmneziaWG: ↓ ${mb(s.awg.tx_bytes)}, ↑ ${mb(s.awg.rx_bytes)}`,
+        s.awg && `Base: ↓ ${mb(s.awg.tx_bytes)}, ↑ ${mb(s.awg.rx_bytes)}`,
       ].filter(Boolean).join(' · ') || 'Нет данных';
     }),
     button(u.enabled ? 'Отключить' : 'Включить', async () => {
@@ -184,7 +184,7 @@ async function showLink(u) {
 async function downloadConf(u) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(await (await api(`/${u.id}/awg`)).blob());
-  a.download = `awg-${u.id.slice(0, 8)}.conf`;
+  a.download = `base-${u.id.slice(0, 8)}.conf`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }

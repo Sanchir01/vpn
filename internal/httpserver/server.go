@@ -212,7 +212,7 @@ func (h *handler) awgConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="awg-%s.conf"`, id.String()[:8]))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="base-%s.conf"`, id.String()[:8]))
 	_, _ = w.Write([]byte(conf))
 }
 
