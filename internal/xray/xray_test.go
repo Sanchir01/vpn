@@ -59,6 +59,11 @@ func TestLink(t *testing.T) {
 	if len(links) != 2 || !strings.Contains(links[1], "sni=www.xbox.com") || !strings.HasSuffix(links[1], "#"+url.PathEscape("Вася phone · www.xbox.com")) {
 		t.Fatalf("links = %v", links)
 	}
+	p.Label = "🇩🇪 DE"
+	if l := p.Links("11111111-2222-3333-4444-555555555555", "Вася")[0]; !strings.HasSuffix(l, "#"+url.PathEscape("🇩🇪 DE · Вася")) {
+		t.Fatalf("label link = %s", l)
+	}
+	p.Label = ""
 	link := links[0]
 
 	u, err := url.Parse(link)

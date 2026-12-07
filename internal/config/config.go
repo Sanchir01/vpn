@@ -11,11 +11,14 @@ import (
 )
 
 type Config struct {
-	Env      string   `yaml:"env" env:"ENV" env-default:"dev"`
-	HTTP     HTTP     `yaml:"http"`
-	Postgres Postgres `yaml:"postgres"`
-	AWG      AWG      `yaml:"awg"`
-	Xray     Xray     `yaml:"xray"`
+	Env string `yaml:"env" env:"ENV" env-default:"dev"`
+	// ServerLabel — подпись сервера (например «🇩🇪 Германия»): префикс названия в vless://-ссылках
+	// и, без не-ASCII символов, имя скачиваемого .conf.
+	ServerLabel string   `yaml:"server_label" env:"SERVER_LABEL"`
+	HTTP        HTTP     `yaml:"http"`
+	Postgres    Postgres `yaml:"postgres"`
+	AWG         AWG      `yaml:"awg"`
+	Xray        Xray     `yaml:"xray"`
 }
 
 // Xray — VLESS + REALITY + XTLS-Vision.

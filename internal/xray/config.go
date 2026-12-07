@@ -159,11 +159,15 @@ type LinkParams struct {
 	ShortID     string
 	SNIs        []string // ServerNames: по ссылке на каждый, клиент пробует их по очереди
 	Fingerprint string   // uTLS-отпечаток клиента: chrome, firefox, safari...
+	Label       string   // подпись сервера перед именем пользователя, например «🇩🇪 Германия»
 }
 
 // Links возвращает ссылки для импорта в клиент (v2rayN, Hiddify, AmneziaVPN, v2rayNG, Streisand),
 // по одной на каждый SNI: если провайдер режет один, клиент возьмёт следующий.
 func (p LinkParams) Links(uuid, name string) []string {
+	if p.Label != "" {
+		name = p.Label + " · " + name
+	}
 	links := make([]string, len(p.SNIs))
 	for i, sni := range p.SNIs {
 		tag := name

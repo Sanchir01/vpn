@@ -94,7 +94,7 @@ func do(t *testing.T, h http.Handler, method, path, body string, auth bool) *htt
 }
 
 func TestAPI(t *testing.T) {
-	h := New(&fakeSvc{users: map[uuid.UUID]user.User{}}, token, slog.New(slog.DiscardHandler))
+	h := New(&fakeSvc{users: map[uuid.UUID]user.User{}}, token, "", slog.New(slog.DiscardHandler))
 
 	if rec := do(t, h, "GET", "/healthz", "", false); rec.Code != 200 {
 		t.Fatalf("healthz = %d", rec.Code)
@@ -160,7 +160,7 @@ func TestAPI(t *testing.T) {
 }
 
 func TestAdminPage(t *testing.T) {
-	h := New(&fakeSvc{}, token, slog.New(slog.DiscardHandler))
+	h := New(&fakeSvc{}, token, "", slog.New(slog.DiscardHandler))
 
 	rec := do(t, h, "GET", "/", "", false)
 	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
@@ -171,5 +171,18 @@ func TestAdminPage(t *testing.T) {
 	}
 	if rec := do(t, h, "GET", "/unknown", "", false); rec.Code != 404 {
 		t.Fatalf("неизвестный путь = %d, want 404", rec.Code)
+	}
+}
+
+func TestConfName(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                     "",
+		"🇩🇪 Германия":          "",
+		"🇩🇪 Germany Frankfurt": "Germany-Frankfu",
+		" nl-1 ":               "nl-1",
+	} {
+		if got := confName(in); got != want {
+			t.Errorf("confName(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

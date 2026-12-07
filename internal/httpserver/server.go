@@ -33,13 +33,32 @@ type UserService interface {
 }
 
 type handler struct {
-	svc UserService
-	log *slog.Logger
+	svc      UserService
+	log      *slog.Logger
+	confName string // имя .conf без расширения; пусто — base-<id>
+}
+
+// confName оставляет из подписи только символы, допустимые в имени туннеля WireGuard/awg-quick
+// ([A-Za-z0-9_=+.-], не длиннее 15 — лимит имени интерфейса Linux): клиент называет туннель по файлу.
+func confName(label string) string {
+	b := make([]byte, 0, 15)
+	for _, r := range strings.TrimSpace(label) {
+		switch {
+		case len(b) == 15:
+			return string(b)
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', strings.ContainsRune("_=+.-", r):
+			b = append(b, byte(r))
+		case r == ' ' && len(b) > 0 && b[len(b)-1] != '-':
+			b = append(b, '-')
+		}
+	}
+	return strings.Trim(string(b), "-")
 }
 
 // New собирает роутер. /healthz и страница админки / открыты, всё под /api/ требует Authorization: Bearer <token>.
-func New(svc UserService, token string, log *slog.Logger) http.Handler {
-	h := &handler{svc: svc, log: log}
+// label — подпись сервера; её ASCII-часть становится именем скачиваемого .conf.
+func New(svc UserService, token, label string, log *slog.Logger) http.Handler {
+	h := &handler{svc: svc, log: log, confName: confName(label)}
 
 	api := http.NewServeMux()
 	api.HandleFunc("POST /api/v1/users", h.create)
@@ -212,7 +231,11 @@ func (h *handler) awgConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="base-%s.conf"`, id.String()[:8]))
+	name := h.confName
+	if name == "" {
+		name = "base-" + id.String()[:8]
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.conf"`, name))
 	_, _ = w.Write([]byte(conf))
 }
 

@@ -117,7 +117,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              cfg.HTTP.Addr,
-		Handler:           httpserver.New(svc, cfg.HTTP.Token, log),
+		Handler:           httpserver.New(svc, cfg.HTTP.Token, cfg.ServerLabel, log),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -259,6 +259,7 @@ func newUserService(
 			ShortID:     xrayID.ShortID,
 			SNIs:        cfg.XrayServerNames(),
 			Fingerprint: cfg.Xray.Fingerprint,
+			Label:       cfg.ServerLabel,
 		},
 		DefaultProtocols: defaults,
 		Log:              log,
