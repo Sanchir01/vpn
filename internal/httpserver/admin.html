@@ -183,8 +183,10 @@ async function showLink(u) {
 
 async function downloadConf(u) {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(await (await api(`/${u.id}/awg`)).blob());
-  a.download = `base-${u.id.slice(0, 8)}.conf`;
+  const r = await api(`/${u.id}/awg`);
+  a.href = URL.createObjectURL(await r.blob());
+  // имя задаёт сервер (SERVER_LABEL), blob-ссылка сама его не берёт
+  a.download = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '')?.[1] || `base-${u.id.slice(0, 8)}.conf`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
