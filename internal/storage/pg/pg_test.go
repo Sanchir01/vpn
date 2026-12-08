@@ -201,4 +201,20 @@ func TestUserRepoAndIdentities(t *testing.T) {
 	if first != second {
 		t.Fatal("личность Xray изменилась при повторном запуске")
 	}
+
+	// Сервер, созданный до PQ: seed дописывается один раз, ключ REALITY не меняется.
+	if _, err := pool.Exec(ctx, `UPDATE xray_identity SET mlkem_seed = NULL`); err != nil {
+		t.Fatal(err)
+	}
+	filled, err := xr.GetOrCreate(ctx, xray.GenerateIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := xr.GetOrCreate(ctx, xray.GenerateIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filled.PrivateKey != first.PrivateKey || filled.MLKEMSeed == first.MLKEMSeed || again != filled {
+		t.Fatal("seed должен дописаться один раз, не трогая ключ REALITY")
+	}
 }

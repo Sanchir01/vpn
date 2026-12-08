@@ -42,7 +42,7 @@ The data flows in this order: config → Postgres (identities + users) → AWG e
 - **`internal/config`**: uses `cleanenv`. It loads YAML from the path argument or `CONFIG_PATH`, and env vars override the YAML. With no file, it builds the config from env only. `HTTP_TOKEN` and `AWG_ENDPOINT` (the public `host:port` written into client configs) are required. `XRAY_*` settings default to Xray disabled; `XRAY_ENDPOINT` falls back to the `AWG_ENDPOINT` host plus `XRAY_PORT`.
 - **`internal/storage/pg`**: `Connect` opens a pgx pool and **applies the embedded goose migrations on startup** (`migrations/embed.go` embeds `migrations/pg/*.sql`). Migrations are never run by hand in production. Add new ones as `migrations/pg/0000N_*.sql` with `-- +goose Up/Down`.
   - `IdentityRepo.GetOrCreate` keeps a single-row `server_identity` (the server private key and obfuscation params) using `INSERT ... ON CONFLICT DO NOTHING` followed by a read-back. **This identity must never change**: if it does, every client config already issued stops working.
-  - `XrayIdentityRepo.GetOrCreate` does the same for `xray_identity` (REALITY private key + shortId). **It must never change either**: the public key and shortId are baked into every issued `vless://` link.
+  - `XrayIdentityRepo.GetOrCreate` does the same for `xray_identity` (REALITY private key + shortId + `mlkem_seed`). **It must never change either**: the public key, shortId and the ML-KEM client key are baked into every issued `vless://` link. Rows created before `mlkem_seed` existed get it filled once.
   - `UserRepo`: a `users` row plus an optional `peers` row (AWG) and an optional `vless_clients` row, written in one transaction and deleted by cascade. It maps a unique violation on `peers_address_key` to `user.ErrAddressTaken`. H1–H4 are `uint32`, stored as `BIGINT`.
 - **`internal/awg`**: wraps the userspace device.
   - `Tunnel` is the interface the rest of the code should depend on.
@@ -57,6 +57,7 @@ The data flows in this order: config → Postgres (identities + users) → AWG e
 - **`internal/ipam`**: IPv4 pool. The server takes the first host (`.1`). `Next(used)` returns the lowest free `/32`, skipping the network, server and broadcast addresses.
 - **`internal/xray`**:
   - `ServerConfig.JSON` generates the Xray config: a VLESS+REALITY inbound with an empty client list, the gRPC API on localhost only (`Validate` rejects anything else), stats, and a routing rule that blocks clients from private/loopback networks (otherwise they could reach the API and Postgres).
+  - `XRAY_PQ_PORT` (0 = off) adds a second inbound `vless-pq-in` with VLESS Encryption `mlkem768x25519plus` (post-quantum). It needs its own port because an inbound with `decryption` rejects `encryption=none` links. Users go into both inbounds; `/vless` appends PQ links after the plain ones.
   - `Client` implements `Proxy` over gRPC. Add and remove are idempotent. When Xray is down, errors wrap `ErrUnavailable`.
   - `Process` runs `XRAY_BIN` as a child process and restarts it with backoff. With `XRAY_BIN` empty, Xray is expected to run externally (systemd/docker) and read `XRAY_CONFIG_PATH`.
   - **Users added through the API live only in Xray's memory.** `Watch` polls uptime and calls `user.Service.SyncVLESS` after every (re)start.

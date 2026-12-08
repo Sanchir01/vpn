@@ -14,6 +14,9 @@ import (
 const (
 	// InboundTag — тег VLESS-inbound, к нему обращается API при добавлении пользователей.
 	InboundTag = "vless-in"
+	// PQInboundTag — второй inbound с постквантовым VLESS Encryption (свой порт: старые
+	// ссылки с encryption=none он не принимает).
+	PQInboundTag = "vless-pq-in"
 	// Flow — XTLS-Vision: убирает признак «TLS внутри TLS».
 	Flow = "xtls-rprx-vision"
 )
@@ -29,6 +32,7 @@ var privateNets = []string{
 type ServerConfig struct {
 	Listen  string // адрес VLESS-inbound, обычно 0.0.0.0
 	Port    int    // обычно 443
+	PQPort  int    // порт PQ-inbound; 0 — выключен
 	APIAddr string // адрес gRPC API, только localhost: 127.0.0.1:10085
 	// Target — настоящий сайт с TLS 1.3 + HTTP/2, под который маскируется REALITY (host:port).
 	Target string
@@ -51,6 +55,9 @@ func (c ServerConfig) Validate() error {
 	var errs []error
 	if c.Port <= 0 || c.Port > 65535 {
 		errs = append(errs, errors.New("xray: port must be 1..65535"))
+	}
+	if c.PQPort < 0 || c.PQPort > 65535 || (c.PQPort != 0 && c.PQPort == c.Port) {
+		errs = append(errs, errors.New("xray: pq port must be 0 (off) or 1..65535 and differ from port"))
 	}
 	if host, port, err := net.SplitHostPort(c.Target); err != nil || host == "" || port == "" {
 		errs = append(errs, fmt.Errorf("xray: reality target %q must be host:port", c.Target))
@@ -82,6 +89,33 @@ func (c ServerConfig) JSON() ([]byte, error) {
 		listen = "0.0.0.0"
 	}
 
+	inbound := func(tag string, port int, decryption string) map[string]any {
+		return map[string]any{
+			"tag":      tag,
+			"listen":   listen,
+			"port":     port,
+			"protocol": "vless",
+			"settings": map[string]any{"clients": []any{}, "decryption": decryption},
+			"streamSettings": map[string]any{
+				"network":  "tcp",
+				"security": "reality",
+				"realitySettings": map[string]any{
+					"show":        false,
+					"target":      c.Target,
+					"xver":        0,
+					"serverNames": c.serverNames(),
+					"privateKey":  c.Identity.PrivateKeyString(),
+					"shortIds":    []string{c.Identity.ShortID},
+				},
+			},
+			"sniffing": map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}},
+		}
+	}
+	inbounds := []any{inbound(InboundTag, c.Port, "none")}
+	if c.PQPort != 0 {
+		inbounds = append(inbounds, inbound(PQInboundTag, c.PQPort, c.Identity.DecryptionString()))
+	}
+
 	cfg := map[string]any{
 		// access: none — не пишем, куда ходят пользователи.
 		"log": map[string]any{"loglevel": logLevel, "access": "none", "dnsLog": false},
@@ -96,26 +130,7 @@ func (c ServerConfig) JSON() ([]byte, error) {
 				"0": map[string]any{"statsUserUplink": true, "statsUserDownlink": true},
 			},
 		},
-		"inbounds": []any{map[string]any{
-			"tag":      InboundTag,
-			"listen":   listen,
-			"port":     c.Port,
-			"protocol": "vless",
-			"settings": map[string]any{"clients": []any{}, "decryption": "none"},
-			"streamSettings": map[string]any{
-				"network":  "tcp",
-				"security": "reality",
-				"realitySettings": map[string]any{
-					"show":        false,
-					"target":      c.Target,
-					"xver":        0,
-					"serverNames": c.serverNames(),
-					"privateKey":  c.Identity.PrivateKeyString(),
-					"shortIds":    []string{c.Identity.ShortID},
-				},
-			},
-			"sniffing": map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}},
-		}},
+		"inbounds": inbounds,
 		"outbounds": []any{
 			map[string]any{"tag": "direct", "protocol": "freedom"},
 			map[string]any{"tag": "block", "protocol": "blackhole"},
@@ -160,27 +175,39 @@ type LinkParams struct {
 	SNIs        []string // ServerNames: по ссылке на каждый, клиент пробует их по очереди
 	Fingerprint string   // uTLS-отпечаток клиента: chrome, firefox, safari...
 	Label       string   // подпись сервера перед именем пользователя, например «🇩🇪 Германия»
+	PQPort      int      // порт PQ-inbound; 0 — PQ-ссылки не выдаются
+	Encryption  string   // Identity.EncryptionString()
 }
 
 // Links возвращает ссылки для импорта в клиент (v2rayN, Hiddify, AmneziaVPN, v2rayNG, Streisand),
 // по одной на каждый SNI: если провайдер режет один, клиент возьмёт следующий.
+// При PQPort за ними идут такие же постквантовые ссылки; первая ссылка всегда обычная.
 func (p LinkParams) Links(uuid, name string) []string {
 	if p.Label != "" {
 		name = p.Label + " · " + name
 	}
-	links := make([]string, len(p.SNIs))
+	var links []string
 	for i, sni := range p.SNIs {
 		tag := name
 		if i > 0 {
 			tag += " · " + sni
 		}
-		links[i] = p.link(uuid, tag, sni)
+		links = append(links, p.link(uuid, tag, sni, p.Port, "none"))
+	}
+	if p.PQPort != 0 {
+		for i, sni := range p.SNIs {
+			tag := name + " · PQ"
+			if i > 0 {
+				tag += " · " + sni
+			}
+			links = append(links, p.link(uuid, tag, sni, p.PQPort, p.Encryption))
+		}
 	}
 	return links
 }
 
-func (p LinkParams) link(uuid, name, sni string) string {
-	q := "encryption=none" +
+func (p LinkParams) link(uuid, name, sni string, port int, encryption string) string {
+	q := "encryption=" + url.QueryEscape(encryption) +
 		"&flow=" + Flow +
 		"&security=reality" +
 		"&sni=" + url.QueryEscape(sni) +
@@ -188,5 +215,5 @@ func (p LinkParams) link(uuid, name, sni string) string {
 		"&pbk=" + url.QueryEscape(p.PublicKey) +
 		"&sid=" + url.QueryEscape(p.ShortID) +
 		"&type=tcp"
-	return "vless://" + uuid + "@" + net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) + "?" + q + "#" + url.PathEscape(name)
+	return "vless://" + uuid + "@" + net.JoinHostPort(p.Host, strconv.Itoa(port)) + "?" + q + "#" + url.PathEscape(name)
 }

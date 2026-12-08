@@ -195,6 +195,7 @@ func startXray(ctx context.Context, bg *sync.WaitGroup, cfg *config.Config, id x
 	err := xray.WriteConfig(cfg.Xray.ConfigPath, xray.ServerConfig{
 		Listen:      cfg.Xray.Listen,
 		Port:        cfg.Xray.Port,
+		PQPort:      cfg.Xray.PQPort,
 		APIAddr:     cfg.Xray.APIAddr,
 		Target:      cfg.Xray.RealityTarget,
 		ServerNames: cfg.XrayServerNames(),
@@ -206,7 +207,11 @@ func startXray(ctx context.Context, bg *sync.WaitGroup, cfg *config.Config, id x
 	}
 	log.Info("конфиг Xray записан", "path", cfg.Xray.ConfigPath)
 
-	client, err := xray.Dial(cfg.Xray.APIAddr)
+	tags := []string{xray.InboundTag}
+	if cfg.Xray.PQPort != 0 {
+		tags = append(tags, xray.PQInboundTag)
+	}
+	client, err := xray.Dial(cfg.Xray.APIAddr, tags...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -260,6 +265,8 @@ func newUserService(
 			SNIs:        cfg.XrayServerNames(),
 			Fingerprint: cfg.Xray.Fingerprint,
 			Label:       cfg.ServerLabel,
+			PQPort:      cfg.Xray.PQPort,
+			Encryption:  xrayID.EncryptionString(),
 		},
 		DefaultProtocols: defaults,
 		Log:              log,

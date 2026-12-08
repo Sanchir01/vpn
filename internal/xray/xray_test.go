@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -43,6 +44,18 @@ func TestIdentity(t *testing.T) {
 	want := base64.RawURLEncoding.EncodeToString(k.PublicKey().Bytes())
 	if id.PublicKey() != want {
 		t.Fatalf("public key = %s, want %s", id.PublicKey(), want)
+	}
+
+	// PQ-ключи: seed переживает БД, клиентский ключ детерминирован и совпадает с `xray mlkem768`.
+	if seed, err := ParseMLKEMSeed(base64.RawURLEncoding.EncodeToString(id.MLKEMSeed[:])); err != nil || seed != id.MLKEMSeed {
+		t.Fatalf("seed round trip: %v", err)
+	}
+	dk, _ := mlkem.NewDecapsulationKey768(id.MLKEMSeed[:])
+	if want := "mlkem768x25519plus.native.0rtt." + base64.RawURLEncoding.EncodeToString(dk.EncapsulationKey().Bytes()); id.EncryptionString() != want {
+		t.Fatalf("encryption = %s", id.EncryptionString())
+	}
+	if want := "mlkem768x25519plus.native.600s." + base64.RawURLEncoding.EncodeToString(id.MLKEMSeed[:]); id.DecryptionString() != want {
+		t.Fatalf("decryption = %s", id.DecryptionString())
 	}
 
 	if err := (Identity{ShortID: "abc"}).Validate(); err == nil {
@@ -86,6 +99,20 @@ func TestLink(t *testing.T) {
 		}
 	}
 
+	// PQ: после обычных ссылок те же SNI на PQ-порту с encryption.
+	p.PQPort, p.Encryption = 2053, "mlkem768x25519plus.native.0rtt.KEY"
+	pq := p.Links("x", "n")
+	if len(pq) != 4 || pq[0] != p.Links("x", "n")[0] {
+		t.Fatalf("pq links = %v", pq)
+	}
+	if u, _ := url.Parse(pq[2]); u.Port() != "2053" || u.Query().Get("encryption") != p.Encryption || u.Fragment != "n · PQ" {
+		t.Fatalf("pq link = %s", pq[2])
+	}
+	if u, _ := url.Parse(pq[0]); u.Port() != "443" || u.Query().Get("encryption") != "none" {
+		t.Fatalf("plain link changed: %s", pq[0])
+	}
+	p.PQPort = 0
+
 	// IPv6-адрес должен быть в скобках.
 	p.Host = "2001:db8::1"
 	if u, _ := url.Parse(p.Links("x", "n")[0]); u.Host != "[2001:db8::1]:443" {
@@ -98,6 +125,10 @@ func TestConfigValidate(t *testing.T) {
 	bad := ServerConfig{Port: 0, APIAddr: "nope", Target: "no-port", Identity: id}
 	if _, err := bad.JSON(); err == nil {
 		t.Fatal("want validation error")
+	}
+	same := ServerConfig{Port: 443, PQPort: 443, APIAddr: "127.0.0.1:10085", Target: "a.example:443", Identity: id}
+	if _, err := same.JSON(); err == nil {
+		t.Fatal("pq port == port must be rejected")
 	}
 }
 
@@ -121,6 +152,7 @@ func TestRealXray(t *testing.T) {
 	data, err := ServerConfig{
 		Listen:   "127.0.0.1",
 		Port:     freePort(t),
+		PQPort:   freePort(t),
 		APIAddr:  apiAddr,
 		Target:   "www.microsoft.com:443",
 		Identity: id,
@@ -136,7 +168,7 @@ func TestRealXray(t *testing.T) {
 	}
 	defer inst.Close()
 
-	c, err := Dial(apiAddr)
+	c, err := Dial(apiAddr, InboundTag, PQInboundTag)
 	if err != nil {
 		t.Fatal(err)
 	}

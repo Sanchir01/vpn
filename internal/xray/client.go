@@ -49,10 +49,15 @@ type Client struct {
 	conn    *grpc.ClientConn
 	handler handlercmd.HandlerServiceClient
 	stats   statscmd.StatsServiceClient
+	tags    []string // inbound'ы, в которые добавляются пользователи
 }
 
 // Dial создаёт клиента. Соединение ленивое: Xray может подняться позже.
-func Dial(addr string) (*Client, error) {
+// tags — inbound'ы для пользователей; по умолчанию только InboundTag.
+func Dial(addr string, tags ...string) (*Client, error) {
+	if len(tags) == 0 {
+		tags = []string{InboundTag}
+	}
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return nil, fmt.Errorf("xray: dial api: %w", err)
@@ -61,6 +66,7 @@ func Dial(addr string) (*Client, error) {
 		conn:    conn,
 		handler: handlercmd.NewHandlerServiceClient(conn),
 		stats:   statscmd.NewStatsServiceClient(conn),
+		tags:    tags,
 	}, nil
 }
 
@@ -74,24 +80,28 @@ func (c *Client) AddUser(ctx context.Context, u User) error {
 			Encryption: "none",
 		}),
 	}}
-	_, err := c.handler.AlterInbound(ctx, &handlercmd.AlterInboundRequest{
-		Tag:       InboundTag,
-		Operation: serial.ToTypedMessage(op),
-	})
-	if err != nil && !strings.Contains(err.Error(), "already exists") {
-		return wrapErr("add user", err)
+	for _, tag := range c.tags {
+		_, err := c.handler.AlterInbound(ctx, &handlercmd.AlterInboundRequest{
+			Tag:       tag,
+			Operation: serial.ToTypedMessage(op),
+		})
+		if err != nil && !strings.Contains(err.Error(), "already exists") {
+			return wrapErr("add user", err)
+		}
 	}
 	return nil
 }
 
 // RemoveUser удаляет пользователя; отсутствующий — не ошибка.
 func (c *Client) RemoveUser(ctx context.Context, email string) error {
-	_, err := c.handler.AlterInbound(ctx, &handlercmd.AlterInboundRequest{
-		Tag:       InboundTag,
-		Operation: serial.ToTypedMessage(&handlercmd.RemoveUserOperation{Email: email}),
-	})
-	if err != nil && !strings.Contains(err.Error(), "not found") {
-		return wrapErr("remove user", err)
+	for _, tag := range c.tags {
+		_, err := c.handler.AlterInbound(ctx, &handlercmd.AlterInboundRequest{
+			Tag:       tag,
+			Operation: serial.ToTypedMessage(&handlercmd.RemoveUserOperation{Email: email}),
+		})
+		if err != nil && !strings.Contains(err.Error(), "not found") {
+			return wrapErr("remove user", err)
+		}
 	}
 	return nil
 }

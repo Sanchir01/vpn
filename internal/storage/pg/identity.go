@@ -2,6 +2,7 @@ package pg
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -63,25 +64,34 @@ func (r *XrayIdentityRepo) GetOrCreate(ctx context.Context, gen func() (xray.Ide
 	if err != nil {
 		return xray.Identity{}, err
 	}
+	seed := base64.RawURLEncoding.EncodeToString(id.MLKEMSeed[:])
 	_, err = r.db.Exec(ctx, `
-		INSERT INTO xray_identity (id, private_key, short_id)
-		VALUES (1, $1, $2)
+		INSERT INTO xray_identity (id, private_key, short_id, mlkem_seed)
+		VALUES (1, $1, $2, $3)
 		ON CONFLICT (id) DO NOTHING`,
-		id.PrivateKeyString(), id.ShortID)
+		id.PrivateKeyString(), id.ShortID, seed)
 	if err != nil {
 		return xray.Identity{}, fmt.Errorf("pg: insert xray identity: %w", err)
 	}
+	// Сервер, созданный до PQ: seed дописывается один раз, существующий не перезаписывается.
+	_, err = r.db.Exec(ctx, `UPDATE xray_identity SET mlkem_seed = $1 WHERE id = 1 AND mlkem_seed IS NULL`, seed)
+	if err != nil {
+		return xray.Identity{}, fmt.Errorf("pg: set xray mlkem seed: %w", err)
+	}
 
 	var (
-		pk  string
-		res xray.Identity
+		pk, ms string
+		res    xray.Identity
 	)
-	err = r.db.QueryRow(ctx, `SELECT private_key, short_id FROM xray_identity WHERE id = 1`).
-		Scan(&pk, &res.ShortID)
+	err = r.db.QueryRow(ctx, `SELECT private_key, short_id, mlkem_seed FROM xray_identity WHERE id = 1`).
+		Scan(&pk, &res.ShortID, &ms)
 	if err != nil {
 		return xray.Identity{}, fmt.Errorf("pg: select xray identity: %w", err)
 	}
 	if res.PrivateKey, err = xray.ParsePrivateKey(pk); err != nil {
+		return xray.Identity{}, err
+	}
+	if res.MLKEMSeed, err = xray.ParseMLKEMSeed(ms); err != nil {
 		return xray.Identity{}, err
 	}
 	return res, res.Validate()
