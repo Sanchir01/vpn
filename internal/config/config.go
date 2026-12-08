@@ -41,7 +41,7 @@ type Xray struct {
 	RealityServerNames []string `yaml:"reality_server_names" env:"XRAY_REALITY_SERVER_NAMES" env-separator:","`
 	// Endpoint — host:port в vless://-ссылках; пусто — хост из AWG_ENDPOINT и Port.
 	Endpoint    string `yaml:"endpoint" env:"XRAY_ENDPOINT"`
-	Fingerprint string `yaml:"fingerprint" env:"XRAY_FINGERPRINT" env-default:"chrome"`
+	Fingerprint string `yaml:"fingerprint" env:"XRAY_FINGERPRINT" env-default:"pq"`
 	LogLevel    string `yaml:"log_level" env:"XRAY_LOG_LEVEL" env-default:"warning"`
 }
 
@@ -140,6 +140,9 @@ func (c *Config) validate() error {
 	}
 	if c.Xray.Port <= 0 || c.Xray.Port > 65535 {
 		errs = append(errs, errors.New("xray.port must be 1..65535"))
+	}
+	if c.Xray.Fingerprint != "pq" {
+		errs = append(errs, fmt.Errorf("xray.fingerprint (XRAY_FINGERPRINT): строгая PQ-сборка поддерживает только %q, получено %q", "pq", c.Xray.Fingerprint))
 	}
 	if c.AWG.Endpoint != "" {
 		if _, _, err := c.XrayEndpoint(); err != nil {

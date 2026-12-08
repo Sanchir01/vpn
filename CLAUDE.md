@@ -15,10 +15,10 @@ Users live in PostgreSQL and are managed through a bearer-token HTTP API. Code c
 Tooling is driven by [Task](https://taskfile.dev) (`Taskfile.yaml`). Tools are installed into `./bin` by `task install-deps`.
 
 - Build: `go build ./...` (or `task build`, which writes `./bin/main`)
-- Run with `.env`: `task run` (builds Xray first via `task install-xray`)
-- Xray binary: `task install-xray` builds `./bin/xray(.exe)` from source at the `xray-core` version pinned in `go.mod`, so the gRPC API always matches. Do not download release binaries instead.
+- Run with `.env`: `task run` (builds the strict Xray fork first via `task install-xray-pq-strict`)
+- Xray binary: `task install-xray` is a deprecated alias for `task install-xray-pq-strict`; the root `go.mod` globally replaces `xray-core` with the strict local fork, so this module does not produce a stock `./bin/xray(.exe)` binary. The strict target always rebuilds `./bin/xray-pq-strict(.exe)` and does not overwrite existing `./bin/xray(.exe)` or `./bin/xray-pq(.exe)`. Do not download release binaries instead.
 - Postgres integration tests: `TEST_POSTGRES_DSN=postgres://postgres:postgres@localhost:5435/vpn_test?sslmode=disable go test ./internal/storage/pg`. **They wipe the `public` schema**, so never point them at a real database. Without the variable they are skipped.
-- Docker (Linux host, prod): `docker compose up -d --build` (`docker-compose.yaml`, project `myvpn-prod`, separate from the dev Postgres in `docker-compose.dev.yaml`). The container gets `NET_ADMIN` + `/dev/net/tun`; Xray is built in the image from the go.mod version. API is bound to `127.0.0.1:8080` on the host.
+- Docker (Linux host, prod): `docker compose up -d --build` (`docker-compose.yaml`, project `myvpn-prod`, separate from the dev Postgres in `docker-compose.dev.yaml`). The container gets `NET_ADMIN` + `/dev/net/tun`; Xray is built in the image from the local `third_party` forks pinned in `go.mod` (`/app/xray-pq-strict`, strict `fp=pq`). API is bound to `127.0.0.1:8080` on the host.
 - Hot reload: `air`, which reads `.air.toml` and builds into `./tmp/main(.exe)`
 - All tests: `go test ./...`
 - Single test: `go test ./internal/ipam -run TestName -v`
@@ -58,7 +58,7 @@ The data flows in this order: config → Postgres (identities + users) → AWG e
 - **`internal/xray`**:
   - `ServerConfig.JSON` generates the Xray config: a VLESS+REALITY inbound with an empty client list, the gRPC API on localhost only (`Validate` rejects anything else), stats, and a routing rule that blocks clients from private/loopback networks (otherwise they could reach the API and Postgres).
   - `Client` implements `Proxy` over gRPC. Add and remove are idempotent. When Xray is down, errors wrap `ErrUnavailable`.
-  - `Process` runs `XRAY_BIN` as a child process and restarts it with backoff. With `XRAY_BIN` empty, Xray is expected to run externally (systemd/docker) and read `XRAY_CONFIG_PATH`.
+  - `Process` runs `XRAY_BIN` as a child process and restarts it with backoff. With `XRAY_BIN` empty, Xray is expected to run externally (systemd/docker) and read `XRAY_CONFIG_PATH`; that external binary must be the strict fork built from this module, not a stock/release Xray. Stock binaries lack the server-side strict policy and `fp=pq`.
   - **Users added through the API live only in Xray's memory.** `Watch` polls uptime and calls `user.Service.SyncVLESS` after every (re)start.
   - The `xray_test.go` tests start a real Xray core in-process from the generated config.
 - **`internal/feature/user`**: the domain model (`User` with optional `AWG` and `VLESS`) and `Service`, which keeps the DB, the tunnel and Xray consistent. Its mutex serializes IP allocation and runtime changes against resyncs. The Xray email for a user is the user ID. An unavailable Xray does not fail requests, because `Watch` reloads users later.
@@ -71,4 +71,4 @@ The owner has a personal desktop client for this server, AegisVPN-GUI, in a sepa
 
 ### Dev mode on Windows/macOS
 
-Set `AWG_ENABLED=false` to run without a tunnel. This uses `awg.NoopTunnel` and skips `netsetup`, so the API and DB layers work without root on any OS. Xray works on Windows for real, so the VLESS path can be tested locally (`XRAY_ENABLED=true`, `XRAY_BIN=./bin/xray.exe`). Postgres defaults to `localhost:5435`.
+Set `AWG_ENABLED=false` to run without a tunnel. This uses `awg.NoopTunnel` and skips `netsetup`, so the API and DB layers work without root on any OS. Xray works on Windows for real, so the VLESS path can be tested locally (`XRAY_ENABLED=true`, `XRAY_BIN=./bin/xray-pq-strict`, `XRAY_FINGERPRINT=pq`; build with `task install-xray-pq-strict`; Go resolves `.exe` on Windows). Postgres defaults to `localhost:5435`.

@@ -158,7 +158,7 @@ type LinkParams struct {
 	PublicKey   string // Identity.PublicKey()
 	ShortID     string
 	SNIs        []string // ServerNames: по ссылке на каждый, клиент пробует их по очереди
-	Fingerprint string   // uTLS-отпечаток клиента: chrome, firefox, safari...
+	Fingerprint string   // uTLS-отпечаток: только pq (строгая REALITY-сборка; другие значения отклоняются конфигом)
 	Label       string   // подпись сервера перед именем пользователя, например «🇩🇪 Германия»
 }
 

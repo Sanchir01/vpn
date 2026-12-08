@@ -30,7 +30,7 @@ services:
       POSTGRES_DSN: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-vpn}?sslmode=disable
       AWG_ENABLED: ${AWG_ENABLED:-true}
       XRAY_ENABLED: ${XRAY_ENABLED:-true}
-      XRAY_BIN: /app/xray
+      XRAY_BIN: /app/xray-pq-strict
     # TUN + iptables внутри контейнера.
     cap_add: [NET_ADMIN]
     devices: ['/dev/net/tun:/dev/net/tun']

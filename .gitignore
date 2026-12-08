@@ -1,5 +1,33 @@
+# Локальные секреты и окружение.
 .env
+.env.*
+!.env.example
+
+# Сборка и бинарники.
 /bin/
-# Конфиг Xray генерируется сервером и содержит приватный ключ REALITY.
+/tmp/
 /xray/
-.idea
+*.exe
+*.test
+*.out
+*.prof
+
+# Временные артефакты, логи и захваты.
+*.log
+/captures/
+/logs/
+/pq-loopback-test/
+*.pcap
+
+# Ключи и локальные данные.
+*.pem
+*.key
+*.p12
+*.pfx
+/id_rsa*
+/id_ecdsa*
+/id_ed25519*
+
+# IDE.
+.idea/
+.vscode/

@@ -27,7 +27,7 @@ vars:
   GOLANGCI_LINT: "{{.BIN_DIR}}/golangci-lint{{exeExt}}"
   GOLANG_GOOSE: "{{.BIN_DIR}}/goose{{exeExt}}"
   MOCKERY: "{{.BIN_DIR}}/mockery{{exeExt}}"
-  XRAY: "{{.BIN_DIR}}/xray{{exeExt}}"
+  XRAY_PQ_STRICT: "{{.BIN_DIR}}/xray-pq-strict{{exeExt}}"
 
 tasks:
   install-deps:
@@ -46,17 +46,26 @@ tasks:
       - test -f '{{.GO_FUMPT}}'
       - test -f '{{.MOCKERY}}'
   run:
-    desc: "Run the server with variables from .env (copy .env.example first)"
-    deps: [install-xray]
+    desc: "Run the server with variables from .env (builds the strict PQ Xray fork)"
+    deps: [install-xray-pq-strict]
     cmds:
       - go run ./cmd/main
   install-xray:
-    desc: "Build Xray from source at the version pinned in go.mod into ./bin (works on Windows and Linux)"
+    desc: "DEPRECATED alias for install-xray-pq-strict; this module replaces xray-core with the strict fork"
+    deps: [install-xray-pq-strict]
+  install-xray-pq-strict:
+    desc: "Build the strict PQ Xray fork (fp=pq) into ./bin/xray-pq-strict without touching ./bin/xray"
     cmds:
-      # Версия берётся из go.mod, чтобы gRPC API сервера и бинарника совпадали.
-      - go build -trimpath -ldflags "-s -w" -o '{{.XRAY}}' github.com/xtls/xray-core/main
-    status:
-      - test -f '{{.XRAY}}'
+      # go.mod содержит replace на third_party/xray-core и third_party/reality.
+      # Всегда пересобираем: status по файлу скрывал бы устаревший бинарник после правок форков.
+      - go build -trimpath -ldflags "-s -w" -o '{{.XRAY_PQ_STRICT}}' github.com/xtls/xray-core/main
+  test-pq:
+    desc: "Build strict PQ Xray and run the local 127.0.0.1-only REALITY loopback test"
+    deps: [install-xray-pq-strict]
+    env:
+      PQ_REQUIRE_BINARY: "1"
+    cmds:
+      - go test -v -count=1 -run TestPQRealityLoopback ./internal/pqtest
   db-up:
     desc: "Start PostgreSQL 17.5 in Docker (localhost:5435, db vpn)"
     cmds:

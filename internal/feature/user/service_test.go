@@ -206,7 +206,7 @@ func newFixture(t *testing.T) fixture {
 	f.svc = NewService(Deps{
 		Repo: f.repo, Tunnel: f.tunnel, Proxy: f.proxy, Pool: pool,
 		AWG:   AWGProfile{Obfuscation: obf, Endpoint: "203.0.113.7:51820", AllowedIPs: []string{"0.0.0.0/0"}},
-		VLESS: xray.LinkParams{Host: "203.0.113.7", Port: 443, PublicKey: "PBK", ShortID: "ab", SNIs: []string{"www.microsoft.com", "www.xbox.com"}, Fingerprint: "chrome"},
+		VLESS: xray.LinkParams{Host: "203.0.113.7", Port: 443, PublicKey: "PBK", ShortID: "ab", SNIs: []string{"www.microsoft.com", "www.xbox.com"}, Fingerprint: "pq"},
 		Log:   slog.New(slog.DiscardHandler),
 	})
 	return f

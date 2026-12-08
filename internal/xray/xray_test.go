@@ -54,7 +54,7 @@ func TestIdentity(t *testing.T) {
 }
 
 func TestLink(t *testing.T) {
-	p := LinkParams{Host: "203.0.113.7", Port: 443, PublicKey: "PBK", ShortID: "0123", SNIs: []string{"www.microsoft.com", "www.xbox.com"}, Fingerprint: "chrome"}
+	p := LinkParams{Host: "203.0.113.7", Port: 443, PublicKey: "PBK", ShortID: "0123", SNIs: []string{"www.microsoft.com", "www.xbox.com"}, Fingerprint: "pq"}
 	links := p.Links("11111111-2222-3333-4444-555555555555", "Вася phone")
 	if len(links) != 2 || !strings.Contains(links[1], "sni=www.xbox.com") || !strings.HasSuffix(links[1], "#"+url.PathEscape("Вася phone · www.xbox.com")) {
 		t.Fatalf("links = %v", links)
@@ -79,7 +79,7 @@ func TestLink(t *testing.T) {
 	q := u.Query()
 	for k, v := range map[string]string{
 		"encryption": "none", "flow": Flow, "security": "reality", "sni": "www.microsoft.com",
-		"fp": "chrome", "pbk": "PBK", "sid": "0123", "type": "tcp",
+		"fp": "pq", "pbk": "PBK", "sid": "0123", "type": "tcp",
 	} {
 		if q.Get(k) != v {
 			t.Errorf("%s = %q, want %q", k, q.Get(k), v)

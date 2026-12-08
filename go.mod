@@ -64,3 +64,9 @@ require (
 	lukechampine.com/blake3 v1.4.1 // indirect
 	olympos.io/encoding/edn v0.0.0-20201019073823-d3554ca0b0a3 // indirect
 )
+
+// Локальный PQ-форк REALITY: только X25519MLKEM768 + TLS_AES_256_GCM_SHA384.
+replace github.com/xtls/reality => ./third_party/reality
+
+// Локальный форк xray-core: профиль клиента fp=pq (REALITY + uTLS).
+replace github.com/xtls/xray-core => ./third_party/xray-core
