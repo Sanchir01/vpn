@@ -196,6 +196,7 @@ func startXray(ctx context.Context, bg *sync.WaitGroup, cfg *config.Config, id x
 		Listen:      cfg.Xray.Listen,
 		Port:        cfg.Xray.Port,
 		PQPort:      cfg.Xray.PQPort,
+		XHTTPPort:   cfg.Xray.XHTTPPort,
 		APIAddr:     cfg.Xray.APIAddr,
 		Target:      cfg.Xray.RealityTarget,
 		ServerNames: cfg.XrayServerNames(),
@@ -210,6 +211,9 @@ func startXray(ctx context.Context, bg *sync.WaitGroup, cfg *config.Config, id x
 	tags := []string{xray.InboundTag}
 	if cfg.Xray.PQPort != 0 {
 		tags = append(tags, xray.PQInboundTag)
+	}
+	if cfg.Xray.XHTTPPort != 0 {
+		tags = append(tags, xray.XHTTPInboundTag)
 	}
 	client, err := xray.Dial(cfg.Xray.APIAddr, tags...)
 	if err != nil {
@@ -267,6 +271,7 @@ func newUserService(
 			Label:       cfg.ServerLabel,
 			PQPort:      cfg.Xray.PQPort,
 			Encryption:  xrayID.EncryptionString(),
+			XHTTPPort:   cfg.Xray.XHTTPPort,
 		},
 		DefaultProtocols: defaults,
 		Log:              log,

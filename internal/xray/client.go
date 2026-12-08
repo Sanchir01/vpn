@@ -72,15 +72,19 @@ func Dial(addr string, tags ...string) (*Client, error) {
 
 // AddUser добавляет пользователя; уже существующий — не ошибка.
 func (c *Client) AddUser(ctx context.Context, u User) error {
-	op := &handlercmd.AddUserOperation{User: &protocol.User{
-		Email: u.Email,
-		Account: serial.ToTypedMessage(&vless.Account{
-			Id:         u.UUID,
-			Flow:       Flow,
-			Encryption: "none",
-		}),
-	}}
 	for _, tag := range c.tags {
+		flow := Flow
+		if tag == XHTTPInboundTag {
+			flow = "" // Vision без VLESS Encryption на XHTTP не работает, а аккаунт с Vision отклонит клиента без flow
+		}
+		op := &handlercmd.AddUserOperation{User: &protocol.User{
+			Email: u.Email,
+			Account: serial.ToTypedMessage(&vless.Account{
+				Id:         u.UUID,
+				Flow:       flow,
+				Encryption: "none",
+			}),
+		}}
 		_, err := c.handler.AlterInbound(ctx, &handlercmd.AlterInboundRequest{
 			Tag:       tag,
 			Operation: serial.ToTypedMessage(op),

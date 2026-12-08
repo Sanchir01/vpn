@@ -113,6 +113,15 @@ func TestLink(t *testing.T) {
 	}
 	p.PQPort = 0
 
+	// XHTTP: без flow (Vision только поверх raw TCP), транспорт xhttp.
+	p.XHTTPPort = 8444
+	xh := p.Links("x", "n")
+	if u, _ := url.Parse(xh[2]); len(xh) != 4 || u.Port() != "8444" || u.Query().Get("type") != "xhttp" ||
+		u.Query().Get("flow") != "" || u.Query().Get("path") != XHTTPPath || u.Fragment != "n · XHTTP" {
+		t.Fatalf("xhttp links = %v", xh)
+	}
+	p.XHTTPPort = 0
+
 	// IPv6-адрес должен быть в скобках.
 	p.Host = "2001:db8::1"
 	if u, _ := url.Parse(p.Links("x", "n")[0]); u.Host != "[2001:db8::1]:443" {
@@ -129,6 +138,10 @@ func TestConfigValidate(t *testing.T) {
 	same := ServerConfig{Port: 443, PQPort: 443, APIAddr: "127.0.0.1:10085", Target: "a.example:443", Identity: id}
 	if _, err := same.JSON(); err == nil {
 		t.Fatal("pq port == port must be rejected")
+	}
+	same = ServerConfig{Port: 443, PQPort: 1443, XHTTPPort: 1443, APIAddr: "127.0.0.1:10085", Target: "a.example:443", Identity: id}
+	if _, err := same.JSON(); err == nil {
+		t.Fatal("xhttp port == pq port must be rejected")
 	}
 }
 
@@ -150,13 +163,14 @@ func TestRealXray(t *testing.T) {
 	}
 	apiAddr := "127.0.0.1:" + strconv.Itoa(freePort(t))
 	data, err := ServerConfig{
-		Listen:   "127.0.0.1",
-		Port:     freePort(t),
-		PQPort:   freePort(t),
-		APIAddr:  apiAddr,
-		Target:   "www.microsoft.com:443",
-		Identity: id,
-		LogLevel: "none",
+		Listen:    "127.0.0.1",
+		Port:      freePort(t),
+		PQPort:    freePort(t),
+		XHTTPPort: freePort(t),
+		APIAddr:   apiAddr,
+		Target:    "www.microsoft.com:443",
+		Identity:  id,
+		LogLevel:  "none",
 	}.JSON()
 	if err != nil {
 		t.Fatal(err)
@@ -168,7 +182,7 @@ func TestRealXray(t *testing.T) {
 	}
 	defer inst.Close()
 
-	c, err := Dial(apiAddr, InboundTag, PQInboundTag)
+	c, err := Dial(apiAddr, InboundTag, PQInboundTag, XHTTPInboundTag)
 	if err != nil {
 		t.Fatal(err)
 	}

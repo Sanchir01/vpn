@@ -58,6 +58,7 @@ The data flows in this order: config → Postgres (identities + users) → AWG e
 - **`internal/xray`**:
   - `ServerConfig.JSON` generates the Xray config: a VLESS+REALITY inbound with an empty client list, the gRPC API on localhost only (`Validate` rejects anything else), stats, and a routing rule that blocks clients from private/loopback networks (otherwise they could reach the API and Postgres).
   - `XRAY_PQ_PORT` (0 = off) adds a second inbound `vless-pq-in` with VLESS Encryption `mlkem768x25519plus` (post-quantum). It needs its own port because an inbound with `decryption` rejects `encryption=none` links. Users go into both inbounds; `/vless` appends PQ links after the plain ones.
+  - `XRAY_XHTTP_PORT` (0 = off) adds `vless-xhttp-in`: VLESS+REALITY over XHTTP. Its users have no flow, because Vision without VLESS Encryption works only over raw TCP and Xray rejects a client without flow when the account has Vision. `XRAY_E2E=1 go test ./internal/xray -run TestE2ELinks` pushes real traffic through every link kind (needs internet).
   - `Client` implements `Proxy` over gRPC. Add and remove are idempotent. When Xray is down, errors wrap `ErrUnavailable`.
   - `Process` runs `XRAY_BIN` as a child process and restarts it with backoff. With `XRAY_BIN` empty, Xray is expected to run externally (systemd/docker) and read `XRAY_CONFIG_PATH`.
   - **Users added through the API live only in Xray's memory.** `Watch` polls uptime and calls `user.Service.SyncVLESS` after every (re)start.

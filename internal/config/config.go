@@ -8,6 +8,8 @@ import (
 	"strconv"
 
 	"github.com/ilyakaznacheev/cleanenv"
+
+	"github.com/Sanchir01/vpn/internal/xray"
 )
 
 type Config struct {
@@ -33,6 +35,8 @@ type Xray struct {
 	Port       int    `yaml:"port" env:"XRAY_PORT" env-default:"443"`
 	// PQPort — порт постквантового VLESS (VLESS Encryption ML-KEM-768); 0 — выключен.
 	PQPort int `yaml:"pq_port" env:"XRAY_PQ_PORT" env-default:"0"`
+	// XHTTPPort — порт VLESS+REALITY поверх XHTTP вместо raw TCP; 0 — выключен.
+	XHTTPPort int `yaml:"xhttp_port" env:"XRAY_XHTTP_PORT" env-default:"0"`
 	// APIAddr — gRPC API Xray. Только localhost: API даёт полный контроль над сервером.
 	APIAddr string `yaml:"api_addr" env:"XRAY_API_ADDR" env-default:"127.0.0.1:10085"`
 	// RealityTarget — настоящий иностранный сайт с TLS 1.3 и HTTP/2, под который маскируемся.
@@ -143,8 +147,8 @@ func (c *Config) validate() error {
 	if c.Xray.Port <= 0 || c.Xray.Port > 65535 {
 		errs = append(errs, errors.New("xray.port must be 1..65535"))
 	}
-	if c.Xray.PQPort < 0 || c.Xray.PQPort > 65535 || (c.Xray.PQPort != 0 && c.Xray.PQPort == c.Xray.Port) {
-		errs = append(errs, errors.New("xray.pq_port must be 0 (off) or 1..65535 and differ from xray.port"))
+	if err := xray.ExtraPorts(c.Xray.Port, c.Xray.PQPort, c.Xray.XHTTPPort); err != nil {
+		errs = append(errs, fmt.Errorf("xray.pq_port/xhttp_port: %w", err))
 	}
 	if c.AWG.Endpoint != "" {
 		if _, _, err := c.XrayEndpoint(); err != nil {
