@@ -36,8 +36,11 @@ func (c ClientConfig) Render() string {
 		fmt.Fprintf(&b, "MTU = %d\n", c.MTU)
 	}
 	fmt.Fprintf(&b, "Jc = %d\nJmin = %d\nJmax = %d\n", o.Jc, o.Jmin, o.Jmax)
-	fmt.Fprintf(&b, "S1 = %d\nS2 = %d\n", o.S1, o.S2)
-	fmt.Fprintf(&b, "H1 = %d\nH2 = %d\nH3 = %d\nH4 = %d\n", o.H1, o.H2, o.H3, o.H4)
+	fmt.Fprintf(&b, "S1 = %d\nS2 = %d\nS3 = %d\nS4 = %d\n", o.S1, o.S2, o.S3, o.S4)
+	fmt.Fprintf(&b, "H1 = %s\nH2 = %s\nH3 = %s\nH4 = %s\n", o.H1, o.H2, o.H3, o.H4)
+	if o.I1 != "" {
+		fmt.Fprintf(&b, "I1 = %s\n", o.I1)
+	}
 
 	b.WriteString("\n[Peer]\n")
 	fmt.Fprintf(&b, "PublicKey = %s\n", c.ServerPublic)

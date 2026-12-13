@@ -16,6 +16,8 @@ func NewIdentityRepo(db *pgxpool.Pool) *IdentityRepo { return &IdentityRepo{db: 
 
 // GetOrCreate возвращает сохранённую личность сервера, а при первом запуске
 // сохраняет сгенерированную gen. Безопасно при одновременном старте нескольких процессов.
+// Личность AWG 1.x (s3 IS NULL, создана до миграции 00004) один раз переводится на 2.0:
+// ключ остаётся, маскировка берётся из gen, и все выданные AWG-конфиги надо скачать заново.
 func (r *IdentityRepo) GetOrCreate(ctx context.Context, gen func() (awg.Identity, error)) (awg.Identity, error) {
 	id, err := gen()
 	if err != nil {
@@ -23,29 +25,41 @@ func (r *IdentityRepo) GetOrCreate(ctx context.Context, gen func() (awg.Identity
 	}
 	o := id.Obfuscation
 	_, err = r.db.Exec(ctx, `
-		INSERT INTO server_identity (id, private_key, jc, jmin, jmax, s1, s2, h1, h2, h3, h4)
-		VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		ON CONFLICT (id) DO NOTHING`,
-		id.PrivateKey.String(), o.Jc, o.Jmin, o.Jmax, o.S1, o.S2,
-		int64(o.H1), int64(o.H2), int64(o.H3), int64(o.H4))
+		INSERT INTO server_identity (id, private_key, jc, jmin, jmax, s1, s2, s3, s4,
+			h1, h1_max, h2, h2_max, h3, h3_max, h4, h4_max)
+		VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		ON CONFLICT (id) DO UPDATE SET
+			jc = EXCLUDED.jc, jmin = EXCLUDED.jmin, jmax = EXCLUDED.jmax,
+			s1 = EXCLUDED.s1, s2 = EXCLUDED.s2, s3 = EXCLUDED.s3, s4 = EXCLUDED.s4,
+			h1 = EXCLUDED.h1, h1_max = EXCLUDED.h1_max, h2 = EXCLUDED.h2, h2_max = EXCLUDED.h2_max,
+			h3 = EXCLUDED.h3, h3_max = EXCLUDED.h3_max, h4 = EXCLUDED.h4, h4_max = EXCLUDED.h4_max
+		WHERE server_identity.s3 IS NULL`,
+		id.PrivateKey.String(), o.Jc, o.Jmin, o.Jmax, o.S1, o.S2, o.S3, o.S4,
+		int64(o.H1.Min), int64(o.H1.Max), int64(o.H2.Min), int64(o.H2.Max),
+		int64(o.H3.Min), int64(o.H3.Max), int64(o.H4.Min), int64(o.H4.Max))
 	if err != nil {
-		return awg.Identity{}, fmt.Errorf("pg: insert identity: %w", err)
+		return awg.Identity{}, fmt.Errorf("pg: upsert identity: %w", err)
 	}
 
 	var (
-		pk             string
-		h1, h2, h3, h4 int64
-		res            awg.Identity
+		pk  string
+		h   [8]int64
+		res awg.Identity
 	)
 	ro := &res.Obfuscation
 	err = r.db.QueryRow(ctx, `
-		SELECT private_key, jc, jmin, jmax, s1, s2, h1, h2, h3, h4
+		SELECT private_key, jc, jmin, jmax, s1, s2, s3, s4,
+			h1, h1_max, h2, h2_max, h3, h3_max, h4, h4_max
 		FROM server_identity WHERE id = 1`).
-		Scan(&pk, &ro.Jc, &ro.Jmin, &ro.Jmax, &ro.S1, &ro.S2, &h1, &h2, &h3, &h4)
+		Scan(&pk, &ro.Jc, &ro.Jmin, &ro.Jmax, &ro.S1, &ro.S2, &ro.S3, &ro.S4,
+			&h[0], &h[1], &h[2], &h[3], &h[4], &h[5], &h[6], &h[7])
 	if err != nil {
 		return awg.Identity{}, fmt.Errorf("pg: select identity: %w", err)
 	}
-	ro.H1, ro.H2, ro.H3, ro.H4 = uint32(h1), uint32(h2), uint32(h3), uint32(h4)
+	ro.H1 = awg.HeaderRange{Min: uint32(h[0]), Max: uint32(h[1])}
+	ro.H2 = awg.HeaderRange{Min: uint32(h[2]), Max: uint32(h[3])}
+	ro.H3 = awg.HeaderRange{Min: uint32(h[4]), Max: uint32(h[5])}
+	ro.H4 = awg.HeaderRange{Min: uint32(h[6]), Max: uint32(h[7])}
 	if res.PrivateKey, err = awg.ParseKey(pk); err != nil {
 		return awg.Identity{}, err
 	}

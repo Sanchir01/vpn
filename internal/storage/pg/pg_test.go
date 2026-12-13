@@ -57,6 +57,49 @@ func provider(t *testing.T, pool *pgxpool.Pool) *goose.Provider {
 	return p
 }
 
+// TestIdentityUpgradesFromAWG1: личность 1.x (до 00004) один раз получает маскировку 2.0,
+// ключ сервера сохраняется, дальше личность не меняется.
+func TestIdentityUpgradesFromAWG1(t *testing.T) {
+	pool := testDB(t)
+	ctx := context.Background()
+	p := provider(t, pool)
+
+	if _, err := p.UpTo(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	k, _ := awg.GeneratePrivateKey()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO server_identity (id, private_key, jc, jmin, jmax, s1, s2, h1, h2, h3, h4)
+		VALUES (1, $1, 4, 8, 80, 20, 30, 5, 6, 7, 8)`, k.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := NewIdentityRepo(pool)
+	first, err := repo.GetOrCreate(ctx, awg.GenerateIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.PrivateKey != k {
+		t.Fatal("ключ сервера изменился")
+	}
+	if first.Obfuscation.S3 == 0 || first.Obfuscation.H1.Min == 5 {
+		t.Fatalf("маскировка не обновлена: %+v", first.Obfuscation)
+	}
+	if err := first.Obfuscation.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := repo.GetOrCreate(ctx, awg.GenerateIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != first {
+		t.Fatal("личность изменилась при повторном запуске")
+	}
+}
+
 // TestMigrationMovesPeersToUsers: пиры, созданные до 00002, становятся пользователями.
 func TestMigrationMovesPeersToUsers(t *testing.T) {
 	pool := testDB(t)

@@ -96,6 +96,10 @@ type AWG struct {
 	// Endpoint — публичный host:port сервера, попадает в конфиги клиентов.
 	Endpoint string `yaml:"endpoint" env:"AWG_ENDPOINT"`
 	Verbose  bool   `yaml:"verbose" env:"AWG_VERBOSE"`
+	// I1 — пакет-"подпись" AWG 2.0, который отправитель шлёт перед handshake (теги amneziawg-go).
+	// По умолчанию похож на QUIC Initial. Нужен только отправителю, поэтому смена не ломает
+	// уже выданные конфиги: новое значение получат только заново скачанные.
+	I1 string `yaml:"i1" env:"AWG_I1" env-default:"<b 0xc00000000108><r 8><b 0x000044d0><r 1232>"`
 
 	Client Client `yaml:"client"`
 }

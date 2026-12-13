@@ -55,6 +55,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("awg identity: %w", err)
 	}
+	// I1 нужен только отправителю и в БД не хранится.
+	awgID.Obfuscation.I1 = cfg.AWG.I1
 	xrayID, err := pg.NewXrayIdentityRepo(pool).GetOrCreate(ctx, xray.GenerateIdentity)
 	if err != nil {
 		return fmt.Errorf("xray identity: %w", err)
