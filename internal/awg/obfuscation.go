@@ -9,18 +9,24 @@ import (
 	"strings"
 )
 
-// Размеры сообщений WireGuard (device/noise-protocol.go в amneziawg-go).
+// Параметры AWG 3, которые нужны только отправителю: совпадать на сервере и клиенте не обязаны,
+// поэтому в личности сервера не хранятся и меняются без перевыдачи конфигов.
+// Значения — как по умолчанию в AmneziaVPN: тайминги WireGuard размыты в диапазоны,
+// чтобы по ним нельзя было узнать протокол.
 const (
-	messageInitiationSize  = 148
-	messageResponseSize    = 92
-	messageCookieReplySize = 64
-	// Пакет данных: заголовок 16 байт + тег 16 байт + открытый текст, выровненный по 16.
-	messageTransportSize = 32
-	paddingMultiple      = 16
+	contentPaddingAddition = "10-100" // случайный паддинг внутри зашифрованных пакетов данных
+	rekeyAfterTime         = "100-120"
+	rekeyTimeout           = "3-7"
+	rejectAfterTime        = "150-180"
+	keepaliveTimeout       = "5-15"
+	maxHandshakeAttempts   = "15-20"
 )
 
-// HeaderRange — magic-заголовок AWG 2.0: в каждый пакет пишется случайное значение из [Min, Max],
-// поэтому у пакетов нет постоянных байтов, по которым DPI мог бы их узнать.
+// headerProtectionNonceSize: при header protection первые 12 байт пакета (паддинг S) служат
+// nonce, поэтому S1..S4 не меньше 12 (HeaderCipherNonceSize в amneziawg-go).
+const headerProtectionNonceSize = 12
+
+// HeaderRange — magic-заголовок: в каждый пакет пишется случайное значение из [Min, Max].
 type HeaderRange struct {
 	Min uint32 `json:"min"`
 	Max uint32 `json:"max"`
@@ -29,32 +35,36 @@ type HeaderRange struct {
 // String — формат awg-quick и UAPI.
 func (h HeaderRange) String() string { return fmt.Sprintf("%d-%d", h.Min, h.Max) }
 
-// Obfuscation — параметры маскировки AmneziaWG 2.0.
+// Obfuscation — параметры маскировки AmneziaWG 3.
 //
 //   - Jc/Jmin/Jmax — сколько "мусорных" UDP-пакетов и какого размера слать перед handshake.
-//     Нужны только отправителю (обычно клиенту), совпадать не обязаны.
-//   - S1..S4 — случайный префикс handshake init/response, cookie reply и каждого пакета данных.
+//     Нужны только отправителю.
+//   - S1..S4 — случайный префикс handshake init/response, cookie reply и пакетов данных.
+//     ДОЛЖНЫ совпадать на сервере и клиенте. Мы держим их равными: со случайными хвостами
+//     (RandomTrailers) размер пакета больше не говорит о его типе, и amneziawg-go узнаёт тип
+//     только по заголовку на смещении S. При разных S он читал бы заголовок не там и путал типы.
+//   - H1..H4 — непересекающиеся диапазоны "magic"-заголовков типов сообщений.
 //     ДОЛЖНЫ совпадать на сервере и клиенте.
-//   - H1..H4 — непересекающиеся диапазоны "magic"-заголовков типов сообщений (в WireGuard это
-//     1,2,3,4, по ним DPI и ловит протокол). ДОЛЖНЫ совпадать на сервере и клиенте.
+//   - HeaderProtectionKey — ключ шифрования заголовков (тип, индекс, счётчик), чтобы в них не
+//     было предсказуемых байтов. ДОЛЖЕН совпадать на сервере и клиенте.
 //   - I1 — пакет-"подпись" в формате тегов amneziawg-go, который отправитель шлёт перед мусором
-//     и handshake, чтобы начало потока походило на другой протокол. Нужен только отправителю,
-//     поэтому в личности сервера не хранится: его задаёт AWG_I1.
+//     и handshake. Нужен только отправителю, в личности сервера не хранится: его задаёт AWG_I1.
 //
-// Клиенты AmneziaWG 1.x такие конфиги не понимают.
+// RandomTrailers и DisableCookies всегда включены. Клиенты AmneziaWG 1.x и 2.x такие конфиги не понимают.
 type Obfuscation struct {
-	Jc   int         `json:"jc"`
-	Jmin int         `json:"jmin"`
-	Jmax int         `json:"jmax"`
-	S1   int         `json:"s1"`
-	S2   int         `json:"s2"`
-	S3   int         `json:"s3"`
-	S4   int         `json:"s4"`
-	H1   HeaderRange `json:"h1"`
-	H2   HeaderRange `json:"h2"`
-	H3   HeaderRange `json:"h3"`
-	H4   HeaderRange `json:"h4"`
-	I1   string      `json:"i1,omitempty"`
+	Jc                  int         `json:"jc"`
+	Jmin                int         `json:"jmin"`
+	Jmax                int         `json:"jmax"`
+	S1                  int         `json:"s1"`
+	S2                  int         `json:"s2"`
+	S3                  int         `json:"s3"`
+	S4                  int         `json:"s4"`
+	H1                  HeaderRange `json:"h1"`
+	H2                  HeaderRange `json:"h2"`
+	H3                  HeaderRange `json:"h3"`
+	H4                  HeaderRange `json:"h4"`
+	HeaderProtectionKey Key         `json:"-"`
+	I1                  string      `json:"i1,omitempty"`
 }
 
 // GenerateObfuscation подбирает случайные, но валидные параметры (без I1).
@@ -66,20 +76,12 @@ func GenerateObfuscation() (Obfuscation, error) {
 	}
 	o.Jmin = 8
 	o.Jmax = 80
-	for {
-		for _, s := range []*int{&o.S1, &o.S2, &o.S3} {
-			if *s, err = randInt(15, 150); err != nil {
-				return o, err
-			}
-		}
-		// S4 добавляется к каждому пакету данных: не больше 20, чтобы при MTU 1420 пакет по IPv4 влез в 1500.
-		if o.S4, err = randInt(8, 20); err != nil {
-			return o, err
-		}
-		if o.sizesDistinct() {
-			break
-		}
+	// Не больше 20: S4 добавляется к каждому пакету данных, и при MTU 1420 пакет по IPv4 должен влезть в 1500.
+	s, err := randInt(headerProtectionNonceSize, 20)
+	if err != nil {
+		return o, err
 	}
+	o.S1, o.S2, o.S3, o.S4 = s, s, s, s
 
 	// Восемь разных чисел по возрастанию, разбитые на пары, дают четыре непересекающихся диапазона.
 	vals := make([]uint32, 0, 8)
@@ -96,28 +98,14 @@ func GenerateObfuscation() (Obfuscation, error) {
 	slices.Sort(vals)
 	o.H1, o.H2, o.H3, o.H4 = HeaderRange{vals[0], vals[1]}, HeaderRange{vals[2], vals[3]},
 		HeaderRange{vals[4], vals[5]}, HeaderRange{vals[6], vals[7]}
+
+	if o.HeaderProtectionKey, err = GeneratePresharedKey(); err != nil {
+		return o, err
+	}
 	return o, o.Validate()
 }
 
-// sizesDistinct: тип входящего пакета amneziawg-go узнаёт по размеру и заголовку из диапазона.
-// Если размер handshake-сообщения совпадёт с размером другого сообщения или пакета данных
-// (S4+32+16k), часть таких пакетов случайно попадёт в диапазон заголовка, их примут не за тот
-// тип и отбросят.
-func (o Obfuscation) sizesDistinct() bool {
-	hs := []int{messageInitiationSize + o.S1, messageResponseSize + o.S2, messageCookieReplySize + o.S3}
-	for i, size := range hs {
-		if slices.Contains(hs[i+1:], size) {
-			return false
-		}
-		if d := size - messageTransportSize - o.S4; d >= 0 && d%paddingMultiple == 0 {
-			return false
-		}
-	}
-	return true
-}
-
-// Validate проверяет ограничения, которые amneziawg-go отклонит при настройке, и размеры,
-// при которых он путает типы пакетов.
+// Validate проверяет ограничения amneziawg-go и наши: равные S1..S4 и наличие ключа header protection.
 func (o Obfuscation) Validate() error {
 	var errs []string
 	if o.Jc < 0 || o.Jc > 128 {
@@ -129,11 +117,14 @@ func (o Obfuscation) Validate() error {
 	if o.Jmax >= 1280 {
 		errs = append(errs, "jmax must be < 1280 to avoid fragmentation")
 	}
-	if o.S1 < 0 || o.S2 < 0 || o.S3 < 0 || o.S4 < 0 {
-		errs = append(errs, "s1..s4 must be >= 0")
+	if o.S1 != o.S2 || o.S1 != o.S3 || o.S1 != o.S4 {
+		errs = append(errs, "s1..s4 must be equal (random trailers)")
 	}
-	if !o.sizesDistinct() {
-		errs = append(errs, "s1+148, s2+92, s3+64 must differ from each other and from s4+32+16k")
+	if o.S1 < headerProtectionNonceSize {
+		errs = append(errs, "s1..s4 must be >= 12 (header protection)")
+	}
+	if o.HeaderProtectionKey == (Key{}) {
+		errs = append(errs, "header protection key is required")
 	}
 	hs := []HeaderRange{o.H1, o.H2, o.H3, o.H4}
 	for i, h := range hs {
@@ -154,12 +145,18 @@ func (o Obfuscation) Validate() error {
 
 // uapi возвращает строки для IpcSet устройства.
 func (o Obfuscation) uapi() string {
-	s := fmt.Sprintf("jc=%d\njmin=%d\njmax=%d\ns1=%d\ns2=%d\ns3=%d\ns4=%d\nh1=%s\nh2=%s\nh3=%s\nh4=%s\n",
+	var b strings.Builder
+	fmt.Fprintf(&b, "jc=%d\njmin=%d\njmax=%d\ns1=%d\ns2=%d\ns3=%d\ns4=%d\nh1=%s\nh2=%s\nh3=%s\nh4=%s\n",
 		o.Jc, o.Jmin, o.Jmax, o.S1, o.S2, o.S3, o.S4, o.H1, o.H2, o.H3, o.H4)
 	if o.I1 != "" {
-		s += "i1=" + o.I1 + "\n"
+		fmt.Fprintf(&b, "i1=%s\n", o.I1)
 	}
-	return s
+	fmt.Fprintf(&b, "header_protection_key=%s\nrandom_trailers=true\ndisable_cookies=true\n", o.HeaderProtectionKey.Hex())
+	fmt.Fprintf(&b, "content_padding_addition=%s\nrekey_after_time=%s\nrekey_timeout=%s\n",
+		contentPaddingAddition, rekeyAfterTime, rekeyTimeout)
+	fmt.Fprintf(&b, "reject_after_time=%s\nkeepalive_timeout=%s\nmax_handshake_attempts=%s\n",
+		rejectAfterTime, keepaliveTimeout, maxHandshakeAttempts)
+	return b.String()
 }
 
 func randInt(minV, maxV int64) (int, error) {

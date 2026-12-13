@@ -3,7 +3,7 @@ module github.com/Sanchir01/vpn
 go 1.26.0
 
 require (
-	github.com/amnezia-vpn/amneziawg-go v0.2.19
+	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
 	github.com/fatih/color v1.19.0
 	github.com/google/uuid v1.6.0
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.4

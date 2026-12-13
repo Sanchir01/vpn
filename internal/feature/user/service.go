@@ -44,7 +44,7 @@ type AWGProfile struct {
 	DNS          []string
 	MTU          int
 	AllowedIPs   []string
-	Keepalive    int
+	Keepalive    string
 }
 
 type Deps struct {

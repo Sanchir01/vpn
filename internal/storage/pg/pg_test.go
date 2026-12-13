@@ -57,9 +57,9 @@ func provider(t *testing.T, pool *pgxpool.Pool) *goose.Provider {
 	return p
 }
 
-// TestIdentityUpgradesFromAWG1: личность 1.x (до 00004) один раз получает маскировку 2.0,
+// TestIdentityUpgradesToAWG3: личность 1.x (до 00004) один раз получает маскировку AWG 3,
 // ключ сервера сохраняется, дальше личность не меняется.
-func TestIdentityUpgradesFromAWG1(t *testing.T) {
+func TestIdentityUpgradesToAWG3(t *testing.T) {
 	pool := testDB(t)
 	ctx := context.Background()
 	p := provider(t, pool)
@@ -85,7 +85,7 @@ func TestIdentityUpgradesFromAWG1(t *testing.T) {
 	if first.PrivateKey != k {
 		t.Fatal("ключ сервера изменился")
 	}
-	if first.Obfuscation.S3 == 0 || first.Obfuscation.H1.Min == 5 {
+	if first.Obfuscation.HeaderProtectionKey == (awg.Key{}) || first.Obfuscation.H1.Min == 5 {
 		t.Fatalf("маскировка не обновлена: %+v", first.Obfuscation)
 	}
 	if err := first.Obfuscation.Validate(); err != nil {

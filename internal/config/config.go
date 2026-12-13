@@ -96,7 +96,7 @@ type AWG struct {
 	// Endpoint — публичный host:port сервера, попадает в конфиги клиентов.
 	Endpoint string `yaml:"endpoint" env:"AWG_ENDPOINT"`
 	Verbose  bool   `yaml:"verbose" env:"AWG_VERBOSE"`
-	// I1 — пакет-"подпись" AWG 2.0, который отправитель шлёт перед handshake (теги amneziawg-go).
+	// I1 — пакет-"подпись" AmneziaWG, который отправитель шлёт перед handshake (теги amneziawg-go).
 	// По умолчанию похож на QUIC Initial. Нужен только отправителю, поэтому смена не ломает
 	// уже выданные конфиги: новое значение получат только заново скачанные.
 	I1 string `yaml:"i1" env:"AWG_I1" env-default:"<b 0xc00000000108><r 8><b 0x000044d0><r 1232>"`
@@ -109,7 +109,8 @@ type Client struct {
 	DNS        []string `yaml:"dns" env:"AWG_CLIENT_DNS" env-separator:"," env-default:"1.1.1.1,8.8.8.8"`
 	MTU        int      `yaml:"mtu" env:"AWG_CLIENT_MTU" env-default:"1280"`
 	AllowedIPs []string `yaml:"allowed_ips" env:"AWG_CLIENT_ALLOWED_IPS" env-separator:"," env-default:"0.0.0.0/0,::/0"`
-	Keepalive  int      `yaml:"keepalive" env:"AWG_CLIENT_KEEPALIVE" env-default:"25"`
+	// Keepalive — число секунд или диапазон: в AWG 3 клиент выбирает интервал случайно, как в AmneziaVPN.
+	Keepalive string `yaml:"keepalive" env:"AWG_CLIENT_KEEPALIVE" env-default:"25-35"`
 }
 
 // Load читает YAML (путь из аргумента или CONFIG_PATH), переменные окружения имеют приоритет.

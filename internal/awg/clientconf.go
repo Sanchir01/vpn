@@ -18,7 +18,8 @@ type ClientConfig struct {
 	PresharedKey Key
 	Endpoint     string
 	AllowedIPs   []string
-	Keepalive    int
+	// Keepalive — интервал PersistentKeepalive в секундах, число или диапазон "25-35".
+	Keepalive string
 }
 
 // Render возвращает текст конфигурации в формате awg-quick.
@@ -41,14 +42,19 @@ func (c ClientConfig) Render() string {
 	if o.I1 != "" {
 		fmt.Fprintf(&b, "I1 = %s\n", o.I1)
 	}
+	fmt.Fprintf(&b, "HeaderProtectionKey = %s\nRandomTrailers = on\nDisableCookies = on\n", o.HeaderProtectionKey)
+	fmt.Fprintf(&b, "ContentPaddingAddition = %s\nRekeyAfterTime = %s\nRekeyTimeout = %s\n",
+		contentPaddingAddition, rekeyAfterTime, rekeyTimeout)
+	fmt.Fprintf(&b, "RejectAfterTime = %s\nKeepaliveTimeout = %s\nMaxHandshakeAttempts = %s\n",
+		rejectAfterTime, keepaliveTimeout, maxHandshakeAttempts)
 
 	b.WriteString("\n[Peer]\n")
 	fmt.Fprintf(&b, "PublicKey = %s\n", c.ServerPublic)
 	fmt.Fprintf(&b, "PresharedKey = %s\n", c.PresharedKey)
 	fmt.Fprintf(&b, "Endpoint = %s\n", c.Endpoint)
 	fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(c.AllowedIPs, ", "))
-	if c.Keepalive > 0 {
-		fmt.Fprintf(&b, "PersistentKeepalive = %d\n", c.Keepalive)
+	if c.Keepalive != "" {
+		fmt.Fprintf(&b, "PersistentKeepalive = %s\n", c.Keepalive)
 	}
 	return b.String()
 }

@@ -1,77 +1,96 @@
 package awg
 
 import (
-	"os"
+	"bytes"
+	"fmt"
+	"net/netip"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/amnezia-vpn/amneziawg-go/conn"
-	"github.com/amnezia-vpn/amneziawg-go/device"
-	"github.com/amnezia-vpn/amneziawg-go/tun"
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn/bindtest"
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+	"github.com/amnezia-vpn/amneziawg-go/v3/tun/tuntest"
 )
 
-// TestGeneratedObfuscationAcceptedByAmneziaWG: сгенерированные параметры и I1 по умолчанию
-// принимает настоящий amneziawg-go и отдаёт их обратно без изменений.
-func TestGeneratedObfuscationAcceptedByAmneziaWG(t *testing.T) {
-	for range 100 {
+const testI1 = "<b 0xc00000000108><r 8><b 0x000044d0><r 1232>" // как env-default AWG_I1
+
+// TestServerAndClientTalk: сервер и клиент с маскировкой из GenerateObfuscation проходят
+// handshake и передают пакеты в обе стороны, а amneziawg-go применяет параметры без изменений.
+func TestServerAndClientTalk(t *testing.T) {
+	for range 20 {
 		o, err := GenerateObfuscation()
 		if err != nil {
 			t.Fatal(err)
 		}
-		o.I1 = "<b 0xc00000000108><r 8><b 0x000044d0><r 1232>" // как env-default AWG_I1
-
-		dev := device.NewDevice(newFakeTUN(), conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
-		err = dev.IpcSet(o.uapi())
-		got, _ := dev.IpcGet()
-		dev.Close()
-		if err != nil {
-			t.Fatalf("%+v: %v", o, err)
-		}
-		for _, line := range strings.Split(strings.TrimSpace(o.uapi()), "\n") {
-			if !strings.Contains(got, line+"\n") {
-				t.Fatalf("IpcGet без %q:\n%s", line, got)
-			}
-		}
+		o.I1 = testI1
+		talk(t, o)
 	}
 }
 
-func TestValidateRejectsHandshakeSizeOfDataPacket(t *testing.T) {
+func talk(t *testing.T, o Obfuscation) {
+	t.Helper()
+	srvKey, _ := GeneratePrivateKey()
+	cliKey, _ := GeneratePrivateKey()
+	srvIP, cliIP := netip.MustParseAddr("10.8.0.1"), netip.MustParseAddr("10.8.0.2")
+
+	binds := bindtest.NewChannelBinds()
+	srvTUN, cliTUN := tuntest.NewChannelTUN(), tuntest.NewChannelTUN()
+	logger := device.NewLogger(device.LogLevelSilent, "")
+	srv := device.NewDevice(srvTUN.TUN(), binds[0], logger)
+	defer srv.Close()
+	cli := device.NewDevice(cliTUN.TUN(), binds[1], logger)
+	defer cli.Close()
+
+	if err := srv.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\n", srvKey.Hex()) + o.uapi() +
+		fmt.Sprintf("public_key=%s\nallowed_ip=%s/32\n", cliKey.PublicKey().Hex(), cliIP)); err != nil {
+		t.Fatalf("%+v: %v", o, err)
+	}
+	if err := srv.Up(); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := srv.IpcGet()
+	for _, line := range strings.Split(strings.TrimSpace(o.uapi()), "\n") {
+		// Флаги IpcGet не отдаёт.
+		if !strings.HasPrefix(line, "random_trailers=") && !strings.HasPrefix(line, "disable_cookies=") &&
+			!strings.Contains(got, line+"\n") {
+			t.Fatalf("IpcGet без %q:\n%s", line, got)
+		}
+	}
+	port := regexp.MustCompile(`listen_port=(\d+)`).FindStringSubmatch(got)[1]
+
+	if err := cli.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\n", cliKey.Hex()) + o.uapi() +
+		fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:%s\nallowed_ip=%s/32\n", srvKey.PublicKey().Hex(), port, srvIP)); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Up(); err != nil {
+		t.Fatal(err)
+	}
+
+	send := func(from, to *tuntest.ChannelTUN, dst, src netip.Addr) {
+		msg := tuntest.Ping(dst, src)
+		from.Outbound <- msg
+		select {
+		case recv := <-to.Inbound:
+			if !bytes.Equal(msg, recv) {
+				t.Fatalf("%s -> %s: пакет изменился", src, dst)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s -> %s: пакет не дошёл, %+v", src, dst, o)
+		}
+	}
+	send(cliTUN, srvTUN, srvIP, cliIP)
+	send(srvTUN, cliTUN, cliIP, srvIP)
+}
+
+func TestValidateRequiresEqualPaddings(t *testing.T) {
 	o, err := GenerateObfuscation()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Init совпадает по размеру с пакетом данных из 16 байт открытого текста.
-	o.S4 = messageInitiationSize + o.S1 - messageTransportSize - paddingMultiple
+	o.S4++
 	if o.Validate() == nil {
-		t.Fatal("Validate пропустил совпадение размеров")
+		t.Fatal("Validate пропустил разные S1..S4")
 	}
-}
-
-// fakeTUN — TUN без ОС: устройству для IpcSet он нужен, но пакеты не ходят.
-type fakeTUN struct {
-	closed chan struct{}
-	events chan tun.Event
-}
-
-func newFakeTUN() *fakeTUN {
-	return &fakeTUN{closed: make(chan struct{}), events: make(chan tun.Event)}
-}
-
-func (f *fakeTUN) File() *os.File { return nil }
-
-func (f *fakeTUN) Read([][]byte, []int, int) (int, error) {
-	<-f.closed
-	return 0, os.ErrClosed
-}
-
-func (f *fakeTUN) Write(bufs [][]byte, _ int) (int, error) { return len(bufs), nil }
-func (f *fakeTUN) MTU() (int, error)                       { return 1420, nil }
-func (f *fakeTUN) Name() (string, error)                   { return "fake", nil }
-func (f *fakeTUN) Events() <-chan tun.Event                { return f.events }
-func (f *fakeTUN) BatchSize() int                          { return 1 }
-
-func (f *fakeTUN) Close() error {
-	close(f.closed)
-	close(f.events)
-	return nil
 }
