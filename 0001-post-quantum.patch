@@ -1,0 +1,2053 @@
+From 7239e76c85b065948f005b406a105b1bf796454e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 03:13:35 +0000
+Subject: [PATCH] =?UTF-8?q?=D0=9F=D0=BE=D1=81=D1=82=D0=BA=D0=B2=D0=B0?=
+ =?UTF-8?q?=D0=BD=D1=82=D0=BE=D0=B2=D0=BE=D0=B5=20=D0=B3=D0=B8=D0=B1=D1=80?=
+ =?UTF-8?q?=D0=B8=D0=B4=D0=BD=D0=BE=D0=B5=20=D1=88=D0=B8=D1=84=D1=80=D0=BE?=
+ =?UTF-8?q?=D0=B2=D0=B0=D0=BD=D0=B8=D0=B5:=20X25519=20+=20ML-KEM-768,=20HK?=
+ =?UTF-8?q?DF-SHA-384,=20ChaCha20-Poly1305/AES-256-GCM?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Гибридный обмен выводит PresharedKey AWG-пира; по сети PSK не передаётся.
+- internal/pq: KEM, KDF, AEAD, подтверждение сервера, тесты (в т.ч. независимый вектор)
+- миграция 00006, хранилище, сервис, HTTP (/pq/server-key, /users/{id}/pq)
+- cmd/pqclient: клиентская сторона обмена
+- README-PQ.md: протокол, использование, ограничения
+---
+ CLAUDE.md                             |   1 +
+ README-PQ.md                          | 123 ++++++++++++
+ cmd/main/main.go                      |  15 +-
+ cmd/pqclient/main.go                  | 194 +++++++++++++++++++
+ cmd/pqclient/main_test.go             | 137 ++++++++++++++
+ internal/awg/clientconf.go            |  13 +-
+ internal/config/config.go             |   7 +
+ internal/feature/user/model.go        |   7 +
+ internal/feature/user/pq.go           |  94 ++++++++++
+ internal/feature/user/pq_test.go      | 134 +++++++++++++
+ internal/feature/user/service.go      |   6 +
+ internal/feature/user/service_test.go |  14 ++
+ internal/httpserver/server.go         |  75 +++++++-
+ internal/httpserver/server_test.go    | 117 ++++++++++++
+ internal/pq/aead.go                   |  81 ++++++++
+ internal/pq/hybrid.go                 | 260 ++++++++++++++++++++++++++
+ internal/pq/hybrid_test.go            | 211 +++++++++++++++++++++
+ internal/storage/pg/pq.go             |  53 ++++++
+ internal/storage/pg/pq_test.go        |  80 ++++++++
+ internal/storage/pg/users.go          |  23 ++-
+ migrations/pg/00006_pq.sql            |  25 +++
+ 21 files changed, 1662 insertions(+), 8 deletions(-)
+ create mode 100644 README-PQ.md
+ create mode 100644 cmd/pqclient/main.go
+ create mode 100644 cmd/pqclient/main_test.go
+ create mode 100644 internal/feature/user/pq.go
+ create mode 100644 internal/feature/user/pq_test.go
+ create mode 100644 internal/pq/aead.go
+ create mode 100644 internal/pq/hybrid.go
+ create mode 100644 internal/pq/hybrid_test.go
+ create mode 100644 internal/storage/pg/pq.go
+ create mode 100644 internal/storage/pg/pq_test.go
+ create mode 100644 migrations/pg/00006_pq.sql
+
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 134b8fa..1c049c3 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -63,6 +63,7 @@ The data flows in this order: config → Postgres (identities + users) → AWG e
+   - The `xray_test.go` tests start a real Xray core in-process from the generated config.
+ - **`internal/feature/user`**: the domain model (`User` with optional `AWG` and `VLESS`) and `Service`, which keeps the DB, the tunnel and Xray consistent. Its mutex serializes IP allocation and runtime changes against resyncs. The Xray email for a user is the user ID. An unavailable Xray does not fail requests, because `Watch` reloads users later.
+   - `TrackActivity` (started in `main`, once a minute) writes `users.last_seen_at`: AWG from the peer's last handshake, VLESS from traffic growth since the previous poll, because Xray does not report connection times. `TouchLastSeen` only moves the time forward. The admin page shows it as "был в сети N минут назад".
++- **`internal/pq`** (ветка post-quantum): гибридный обмен X25519 + ML-KEM-768 → HKDF-SHA-384 → `PresharedKey` AWG-пира, подтверждение сервера по AEAD (ChaCha20-Poly1305 или AES-256-GCM). Долговременный ключ сервера хранится в `server_pq_identity`, как и остальные личности **не должен меняться** (клиенты сверяют отпечаток). `user.Service.PQEnroll` пишет PSK в БД и туннель; `.conf` PQ-пира без PSK, его выводит `cmd/pqclient`. Подробности и ограничения: `README-PQ.md`. Отключается `PQ_ENABLED=false`.
+ - **`internal/httpserver`**: `/healthz` and the admin page `/` (embedded `admin.html`, no secrets; it calls the API with a token the admin enters) are open; `/api/v1/users...` requires `Authorization: Bearer <HTTP_TOKEN>`. Endpoints: create/list/get/`PATCH {enabled}`/delete, `/awg` (`.conf`), `/vless` (`{"link", "links"}`: one link per REALITY SNI in `XRAY_REALITY_SERVER_NAMES`; all SNIs must be served by the single `XRAY_REALITY_TARGET`), `/stats`, and `?format=qr` for a PNG QR code.
+ 
+ ### Personal client (AegisVPN)
+diff --git a/README-PQ.md b/README-PQ.md
+new file mode 100644
+index 0000000..7cb7368
+--- /dev/null
++++ b/README-PQ.md
+@@ -0,0 +1,123 @@
++# Постквантовое гибридное шифрование (ветка `post-quantum`)
++
++В AmneziaWG-часть VPN добавлен гибридный обмен ключами **X25519 + ML-KEM-768**. Он выводит
++`PresharedKey` каждого AWG-пира через **HKDF-SHA-384**. Ключ защищён **ChaCha20-Poly1305**
++или **AES-256-GCM** (шифр выбирает клиент).
++
++## Зачем это нужно
++
++Рукопожатие WireGuard/AmneziaWG использует Curve25519. Противник может записывать трафик
++сегодня и расшифровать его, когда появится квантовый компьютер («harvest now, decrypt later»).
++WireGuard подмешивает `PresharedKey` в Noise-рукопожатие. Если PSK получен из обмена с
++ML-KEM-768, записанный трафик не расшифровать, даже сломав Curve25519.
++
++Гибрид надёжен, пока стоек **хотя бы один** из компонентов:
++- X25519 защищает, если ML-KEM окажется уязвим (он новый).
++- ML-KEM защищает от квантового противника.
++
++До этой ветки сервер выдавал случайный PSK и отправлял его в `.conf` по API. Теперь PSK
++выводится из обмена и **по сети не передаётся**.
++
++## Протокол (`internal/pq`)
++
++```
++клиент: eph ← X25519.Generate; ssX = X25519(eph, srvX); (ssPQ, ct) = ML-KEM-768.Encaps(srvKEM)
++клиент → сервер:  eph.Public, ct, cipher
++сервер: ssX = X25519(srvX, eph.Public); ssPQ = ML-KEM-768.Decaps(ct)
++оба:    prk     = HKDF-Extract(SHA-384, salt = "vpn-pq/v1 hybrid X25519+ML-KEM-768", ikm = ssPQ ‖ ssX)
++        psk     = HKDF-Expand(prk, "vpn-pq/v1 psk"     ‖ transcript, 32)
++        confirm = HKDF-Expand(prk, "vpn-pq/v1 confirm" ‖ transcript, 32)
++сервер → клиент:  AEAD_cipher(confirm, "vpn-pq/v1 server confirm", aad = transcript)
++```
++
++- `transcript` — SHA-384 от всех публичных значений обмена, шифра и контекста (`user:<uuid>`).
++  Каждое поле идёт с префиксом длины. Подмена любого поля даёт другие ключи.
++- Подтверждение сервера (AEAD) показывает клиенту, что у сервера тот же ключ. Клиент ставит
++  PSK только после проверки. Повреждённый шифртекст ML-KEM ошибки не вызывает (implicit rejection),
++  но подтверждение не сойдётся.
++- Контекст привязывает ключи к пользователю: обмен одного пользователя нельзя переиграть на другого.
++- Всё взято из стандартной библиотеки Go 1.26 (`crypto/mlkem`, `crypto/ecdh`, `crypto/hkdf`)
++  и `x/crypto/chacha20poly1305`. Своей криптографии нет.
++- Постоянный ключ сервера (приватный X25519 + seed ML-KEM) создаётся при первом запуске,
++  лежит в таблице `server_pq_identity` и больше не меняется. Отпечаток ключа пишется в лог при старте.
++
++## Что изменено
++
++| Файл | Что |
++|---|---|
++| `internal/pq/` | Новый пакет: гибридный KEM, KDF, AEAD, тесты |
++| `migrations/pg/00006_pq.sql` | Таблица `server_pq_identity`, колонки `peers.pq_cipher`, `peers.pq_at` |
++| `internal/storage/pg/pq.go`, `users.go` | Хранение ключа сервера; `SetPQ`; чтение PQ-полей пира |
++| `internal/feature/user/pq.go` | `PQServerKey`, `PQEnroll` (обмен, запись в БД и туннель) |
++| `internal/feature/user/{model,service}.go` | Поля `PQCipher`/`PQAt`; `.conf` без PSK у PQ-пира |
++| `internal/awg/clientconf.go` | `PSKFromPQ`: вместо PSK в `.conf` строка-подсказка |
++| `internal/httpserver/server.go` | Два эндпоинта и поля `pq`, `pq_cipher`, `pq_at` в `awg` |
++| `internal/config/config.go`, `cmd/main/main.go` | `PQ_ENABLED` (по умолчанию `true`) и подключение ключа |
++| `cmd/pqclient/` | Клиентская утилита обмена |
++
++Тесты есть для всех слоёв: `internal/pq`, `internal/feature/user/pq_test.go`,
++`internal/httpserver/server_test.go` (`TestPQAPI`), `internal/storage/pg/pq_test.go`, `cmd/pqclient`.
++
++## API
++
++Оба эндпоинта требуют `Authorization: Bearer <HTTP_TOKEN>`.
++
++- `GET /api/v1/pq/server-key` возвращает публичный ключ сервера
++  (`x25519`, `mlkem768` в base64, `ciphers`, `fingerprint`).
++- `POST /api/v1/users/{id}/pq` принимает
++  `{"cipher": "aes-256-gcm", "client_x25519": "<b64>", "mlkem_ciphertext": "<b64>"}` и возвращает
++  `{"cipher": "...", "confirmation": "<b64>"}`. Сервер сохраняет PSK и сразу применяет его в туннеле.
++  Повторный вызов ротирует PSK.
++- В `GET /api/v1/users/{id}` у `awg` появились `pq`, `pq_cipher`, `pq_at`.
++- После обмена `GET /api/v1/users/{id}/awg` отдаёт `.conf` **без** `PresharedKey`
++  (вместо него строка `# PresharedKey = ...`).
++- При `PQ_ENABLED=false` оба эндпоинта отвечают 404.
++
++## Как пользоваться
++
++```bash
++# 1. Создать пользователя
++curl -H "Authorization: Bearer $HTTP_TOKEN" -X POST localhost:8080/api/v1/users \
++     -d '{"name":"laptop","protocols":["awg"]}'
++
++# 2. Отпечаток ключа сервера: в логе при старте
++#    ("постквантовый ключ сервера", fingerprint=...) или в ответе /api/v1/pq/server-key.
++#    Сверяйте его по доверенному каналу.
++
++# 3. Обмен + готовый .conf с PSK из обмена
++go run ./cmd/pqclient -api https://vpn.example.com -user <uuid> \
++   -fingerprint <hex> -cipher chacha20-poly1305 -out laptop.conf
++#    токен берётся из переменной HTTP_TOKEN; файл пишется с правами 0600
++```
++
++Утилита сама считает отпечаток из полученного ключа и отказывается работать при несовпадении.
++Без `-fingerprint` она требует явного `-trust-on-first-use`.
++
++## Проверки
++
++```bash
++go vet ./... && GOOS=linux go vet ./...
++go test -race ./...
++TEST_POSTGRES_DSN='postgres://postgres:postgres@localhost:5435/vpn_test?sslmode=disable' go test ./internal/storage/pg   # стирает схему public!
++```
++
++- Вывод ключей проверен независимым вектором: `TestDeriveKnownAnswer` сверяет результат с
++  HKDF-SHA-384, посчитанным на Python (`hmac` + `hashlib`).
++- Сквозной прогон: реальный сервер + Postgres + `pqclient`. PSK в БД сервера и в `.conf` клиента совпали.
++  Отпечаток ключа сервера не изменился после перезапуска.
++
++## Ограничения
++
++- **Защищена конфиденциальность трафика**, но не аутентификация против квантового противника:
++  рукопожатие AWG по-прежнему подписано Curve25519. Это защита от «записать сейчас, расшифровать потом»,
++  а не полная постквантовая замена всего протокола.
++- **Нет forward secrecy относительно долговременного ключа сервера.** Клиент шифрует к статическому
++  ML-KEM-ключу сервера. Утечка `server_pq_identity` вместе с записью обмена раскроет PSK этого обмена.
++  Ротация PSK (повторный `pqclient`) ограничивает ущерб. Секрет хранится в БД открытым текстом,
++  как остальные ключи проекта.
++- Аутентичность клиента в обмене обеспечивает Bearer-токен. Запускайте API только по HTTPS
++  (в проекте это Caddy) и сверяйте отпечаток ключа сервера.
++- После обмена или ротации действующая сессия клиента без нового PSK оборвётся при ближайшем
++  рукопожатии. Загрузите новый `.conf` на клиенте.
++- **VLESS/REALITY не затронут.** Постквантовое шифрование VLESS делается средствами самого Xray
++  (`vlessenc` с ML-KEM-768) и в эту ветку не входит.
+diff --git a/cmd/main/main.go b/cmd/main/main.go
+index 9842cfb..eb00b04 100644
+--- a/cmd/main/main.go
++++ b/cmd/main/main.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/Sanchir01/vpn/internal/httpserver"
+ 	"github.com/Sanchir01/vpn/internal/ipam"
+ 	"github.com/Sanchir01/vpn/internal/netsetup"
++	"github.com/Sanchir01/vpn/internal/pq"
+ 	"github.com/Sanchir01/vpn/internal/storage/pg"
+ 	"github.com/Sanchir01/vpn/internal/xray"
+ )
+@@ -65,6 +66,15 @@ func run() error {
+ 		"awg_public_key", awgID.PrivateKey.PublicKey().String(),
+ 		"reality_public_key", xrayID.PublicKey())
+ 
++	// Постквантовый ключ сервера (X25519 + ML-KEM-768): тоже создаётся один раз.
++	var pqKey *pq.ServerKey
++	if cfg.PQ.Enabled {
++		if pqKey, err = pg.NewPQIdentityRepo(pool).GetOrCreate(ctx); err != nil {
++			return fmt.Errorf("pq identity: %w", err)
++		}
++		log.Info("постквантовый ключ сервера (X25519 + ML-KEM-768)", "fingerprint", pqKey.Public().Fingerprint())
++	}
++
+ 	pool4, err := ipam.New(cfg.AWG.Subnet)
+ 	if err != nil {
+ 		return fmt.Errorf("ipam: %w", err)
+@@ -99,7 +109,7 @@ func run() error {
+ 		bg.Wait()
+ 	}()
+ 
+-	svc, err := newUserService(cfg, pg.NewUserRepo(pool), tunnel, proxy, pool4, awgID, xrayID, log)
++	svc, err := newUserService(cfg, pg.NewUserRepo(pool), tunnel, proxy, pool4, awgID, xrayID, pqKey, log)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -225,7 +235,7 @@ func startXray(ctx context.Context, bg *sync.WaitGroup, cfg *config.Config, id x
+ 
+ func newUserService(
+ 	cfg *config.Config, repo user.Repo, tunnel awg.Tunnel, proxy xray.Proxy,
+-	pool4 *ipam.Pool, awgID awg.Identity, xrayID xray.Identity, log *slog.Logger,
++	pool4 *ipam.Pool, awgID awg.Identity, xrayID xray.Identity, pqKey *pq.ServerKey, log *slog.Logger,
+ ) (*user.Service, error) {
+ 	host, port, err := cfg.XrayEndpoint()
+ 	if err != nil {
+@@ -263,6 +273,7 @@ func newUserService(
+ 			Fingerprint: cfg.Xray.Fingerprint,
+ 			Label:       cfg.ServerLabel,
+ 		},
++		PQ:               pqKey,
+ 		DefaultProtocols: defaults,
+ 		Log:              log,
+ 	}), nil
+diff --git a/cmd/pqclient/main.go b/cmd/pqclient/main.go
+new file mode 100644
+index 0000000..bdaebea
+--- /dev/null
++++ b/cmd/pqclient/main.go
+@@ -0,0 +1,194 @@
++// pqclient — клиентская сторона постквантового гибридного обмена (X25519 + ML-KEM-768).
++//
++// Утилита получает у сервера публичный ключ, выполняет обмен для пользователя, проверяет
++// подтверждение сервера и скачивает .conf, вписывая в него PresharedKey, который
++// получен только из обмена и по сети не передавался.
++//
++//	HTTP_TOKEN=... pqclient -api https://vpn.example.com -user <uuid> -fingerprint <hex> -out vpn.conf
++package main
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"flag"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"strings"
++	"time"
++
++	"github.com/Sanchir01/vpn/internal/pq"
++)
++
++func main() {
++	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
++		fmt.Fprintln(os.Stderr, "pqclient:", err)
++		os.Exit(1)
++	}
++}
++
++func run(args []string, stdout, stderr io.Writer) error {
++	fs := flag.NewFlagSet("pqclient", flag.ContinueOnError)
++	fs.SetOutput(stderr)
++	var (
++		api    = fs.String("api", "http://127.0.0.1:8080", "адрес HTTP API сервера")
++		token  = fs.String("token", "", "Bearer-токен (по умолчанию из переменной HTTP_TOKEN)")
++		userID = fs.String("user", "", "UUID пользователя (обязательно)")
++		cipher = fs.String("cipher", string(pq.ChaCha20Poly1305), "AEAD подтверждения: chacha20-poly1305 или aes-256-gcm")
++		fp     = fs.String("fingerprint", "", "ожидаемый отпечаток ключа сервера (из лога сервера при старте)")
++		tofu   = fs.Bool("trust-on-first-use", false, "принять ключ сервера без сверки отпечатка (небезопасно)")
++		out    = fs.String("out", "", "куда записать .conf (по умолчанию stdout)")
++	)
++	if err := fs.Parse(args); err != nil {
++		return err
++	}
++	if *token == "" {
++		*token = os.Getenv("HTTP_TOKEN")
++	}
++	if *userID == "" || *token == "" {
++		return errors.New("нужны -user и токен (-token или HTTP_TOKEN)")
++	}
++	if *fp == "" && !*tofu {
++		return errors.New("задайте -fingerprint (см. лог сервера) или явно -trust-on-first-use")
++	}
++	c, err := pq.ParseCipher(*cipher)
++	if err != nil {
++		return err
++	}
++
++	cl := &client{base: strings.TrimRight(*api, "/"), token: *token, http: &http.Client{Timeout: 30 * time.Second}}
++
++	// 1. Публичный ключ сервера.
++	var sk struct {
++		X25519      string `json:"x25519"`
++		MLKEM768    string `json:"mlkem768"`
++		Fingerprint string `json:"fingerprint"`
++	}
++	if err := cl.json("GET", "/api/v1/pq/server-key", nil, &sk); err != nil {
++		return err
++	}
++	x, err1 := base64.StdEncoding.DecodeString(sk.X25519)
++	m, err2 := base64.StdEncoding.DecodeString(sk.MLKEM768)
++	if err := errors.Join(err1, err2); err != nil {
++		return fmt.Errorf("ключ сервера: %w", err)
++	}
++	pub, err := pq.ParsePublicKey(x, m)
++	if err != nil {
++		return err
++	}
++	// Отпечаток считаем сами: заявленному сервером значению доверять нельзя.
++	got := pub.Fingerprint()
++	if *fp != "" && !strings.EqualFold(strings.TrimSpace(*fp), got) {
++		return fmt.Errorf("отпечаток ключа сервера не совпал: ожидали %s, получили %s", *fp, got)
++	}
++	if *fp == "" {
++		fmt.Fprintf(stderr, "ВНИМАНИЕ: отпечаток %s не сверен\n", got)
++	}
++
++	// 2. Обмен. Контекст (ID пользователя) входит в вывод ключей.
++	req, keys, err := pq.Initiate(pub, []byte("user:"+*userID), c)
++	if err != nil {
++		return err
++	}
++	var res struct {
++		Cipher       string `json:"cipher"`
++		Confirmation string `json:"confirmation"`
++	}
++	err = cl.json("POST", "/api/v1/users/"+*userID+"/pq", map[string]string{
++		"cipher":           string(c),
++		"client_x25519":    base64.StdEncoding.EncodeToString(req.ClientX25519),
++		"mlkem_ciphertext": base64.StdEncoding.EncodeToString(req.MLKEMCiphertext),
++	}, &res)
++	if err != nil {
++		return err
++	}
++	conf, err := base64.StdEncoding.DecodeString(res.Confirmation)
++	if err != nil {
++		return fmt.Errorf("подтверждение: %w", err)
++	}
++	if err := keys.VerifyConfirmation(conf); err != nil {
++		return fmt.Errorf("%w: сервер вывел другой ключ (чужой сервер или подмена)", err)
++	}
++
++	// 3. .conf с PSK из обмена.
++	raw, err := cl.raw("GET", "/api/v1/users/"+*userID+"/awg")
++	if err != nil {
++		return err
++	}
++	text, err := withPSK(string(raw), base64.StdEncoding.EncodeToString(keys.PSK[:]))
++	if err != nil {
++		return err
++	}
++	fmt.Fprintf(stderr, "обмен выполнен (X25519 + ML-KEM-768, HKDF-SHA-384, %s), отпечаток сервера %s\n", res.Cipher, got)
++	if *out == "" {
++		_, err = io.WriteString(stdout, text)
++		return err
++	}
++	return os.WriteFile(*out, []byte(text), 0o600)
++}
++
++const pskPlaceholder = "# PresharedKey = "
++
++// withPSK заменяет строку-подсказку в .conf на настоящий PresharedKey.
++func withPSK(conf, psk string) (string, error) {
++	lines := strings.Split(conf, "\n")
++	for i, l := range lines {
++		if strings.HasPrefix(l, pskPlaceholder) {
++			lines[i] = "PresharedKey = " + psk
++			return strings.Join(lines, "\n"), nil
++		}
++	}
++	return "", errors.New("в .conf нет строки-подсказки PresharedKey: сервер не пометил пир как PQ")
++}
++
++type client struct {
++	base, token string
++	http        *http.Client
++}
++
++func (c *client) raw(method, path string) ([]byte, error) {
++	return c.do(method, path, nil)
++}
++
++func (c *client) json(method, path string, in, out any) error {
++	var body io.Reader
++	if in != nil {
++		b, err := json.Marshal(in)
++		if err != nil {
++			return err
++		}
++		body = bytes.NewReader(b)
++	}
++	b, err := c.do(method, path, body)
++	if err != nil {
++		return err
++	}
++	return json.Unmarshal(b, out)
++}
++
++func (c *client) do(method, path string, body io.Reader) ([]byte, error) {
++	req, err := http.NewRequest(method, c.base+path, body)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Authorization", "Bearer "+c.token)
++	if body != nil {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	resp, err := c.http.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer resp.Body.Close()
++	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	if err != nil {
++		return nil, err
++	}
++	if resp.StatusCode/100 != 2 {
++		return nil, fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, strings.TrimSpace(string(b)))
++	}
++	return b, nil
++}
+diff --git a/cmd/pqclient/main_test.go b/cmd/pqclient/main_test.go
+new file mode 100644
+index 0000000..5ece3b3
+--- /dev/null
++++ b/cmd/pqclient/main_test.go
+@@ -0,0 +1,137 @@
++package main
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/Sanchir01/vpn/internal/pq"
++)
++
++const (
++	testToken = "secret"
++	testUser  = "11111111-1111-1111-1111-111111111111"
++)
++
++// fakeServer повторяет контракт API: те же пути и формат JSON, что у internal/httpserver.
++func fakeServer(t *testing.T, key *pq.ServerKey, serverPSK *[32]byte) *httptest.Server {
++	t.Helper()
++	mux := http.NewServeMux()
++	mux.HandleFunc("GET /api/v1/pq/server-key", func(w http.ResponseWriter, _ *http.Request) {
++		pub := key.Public()
++		_ = json.NewEncoder(w).Encode(map[string]string{
++			"x25519":   base64.StdEncoding.EncodeToString(pub.X25519),
++			"mlkem768": base64.StdEncoding.EncodeToString(pub.MLKEM),
++		})
++	})
++	mux.HandleFunc("POST /api/v1/users/{id}/pq", func(w http.ResponseWriter, r *http.Request) {
++		var in struct{ Cipher, Client_x25519, Mlkem_ciphertext string }
++		_ = json.NewDecoder(r.Body).Decode(&in)
++		x, _ := base64.StdEncoding.DecodeString(in.Client_x25519)
++		ct, _ := base64.StdEncoding.DecodeString(in.Mlkem_ciphertext)
++		c, _ := pq.ParseCipher(in.Cipher)
++		keys, conf, err := key.Respond(pq.Request{Cipher: c, ClientX25519: x, MLKEMCiphertext: ct}, []byte("user:"+r.PathValue("id")))
++		if err != nil {
++			http.Error(w, err.Error(), 400)
++			return
++		}
++		*serverPSK = keys.PSK
++		_ = json.NewEncoder(w).Encode(map[string]string{"cipher": string(c), "confirmation": base64.StdEncoding.EncodeToString(conf)})
++	})
++	mux.HandleFunc("GET /api/v1/users/{id}/awg", func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = w.Write([]byte("[Peer]\nPublicKey = abc\n# PresharedKey = <из обмена>\nEndpoint = 1.2.3.4:51820\n"))
++	})
++	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Authorization") != "Bearer "+testToken {
++			http.Error(w, "unauthorized", 401)
++			return
++		}
++		mux.ServeHTTP(w, r)
++	}))
++}
++
++func TestClientEndToEnd(t *testing.T) {
++	key, _ := pq.GenerateServerKey()
++	var serverPSK [32]byte
++	srv := fakeServer(t, key, &serverPSK)
++	defer srv.Close()
++	fp := key.Public().Fingerprint()
++
++	for _, cipher := range []string{"chacha20-poly1305", "aes-256-gcm"} {
++		out := filepath.Join(t.TempDir(), "vpn.conf")
++		var stderr bytes.Buffer
++		err := run([]string{"-api", srv.URL, "-token", testToken, "-user", testUser, "-cipher", cipher, "-fingerprint", fp, "-out", out}, nil, &stderr)
++		if err != nil {
++			t.Fatalf("%s: %v\n%s", cipher, err, stderr.String())
++		}
++		b, _ := os.ReadFile(out)
++		want := "PresharedKey = " + base64.StdEncoding.EncodeToString(serverPSK[:])
++		if !strings.Contains(string(b), "\n"+want+"\n") || strings.Contains(string(b), "<из обмена>") {
++			t.Fatalf("%s: в .conf нет PSK сервера:\n%s", cipher, b)
++		}
++		if st, _ := os.Stat(out); st.Mode().Perm() != 0o600 {
++			t.Fatalf("права файла %v, want 0600", st.Mode().Perm())
++		}
++	}
++}
++
++func TestClientRefusesWrongFingerprintAndMissingArgs(t *testing.T) {
++	key, _ := pq.GenerateServerKey()
++	var psk [32]byte
++	srv := fakeServer(t, key, &psk)
++	defer srv.Close()
++
++	base := []string{"-api", srv.URL, "-token", testToken, "-user", testUser}
++	// Ключ подменили: отпечаток другой — обмен не должен начаться.
++	other, _ := pq.GenerateServerKey()
++	err := run(append(base, "-fingerprint", other.Public().Fingerprint()), nil, &bytes.Buffer{})
++	if err == nil || !strings.Contains(err.Error(), "отпечаток") {
++		t.Fatalf("чужой отпечаток принят: %v", err)
++	}
++	if psk != [32]byte{} {
++		t.Fatal("обмен начался несмотря на неверный отпечаток")
++	}
++	if err := run(base, nil, &bytes.Buffer{}); err == nil {
++		t.Fatal("без отпечатка и без -trust-on-first-use должна быть ошибка")
++	}
++	if err := run([]string{"-api", srv.URL, "-token", "bad", "-user", testUser, "-trust-on-first-use"}, nil, &bytes.Buffer{}); err == nil ||
++		!strings.Contains(err.Error(), "401") {
++		t.Fatalf("неверный токен: %v", err)
++	}
++	var out bytes.Buffer
++	if err := run(append(base, "-trust-on-first-use"), &out, &bytes.Buffer{}); err != nil || !strings.Contains(out.String(), "\nPresharedKey = ") {
++		t.Fatalf("TOFU: %v\n%s", err, out.String())
++	}
++}
++
++func TestClientDetectsServerWithOtherKey(t *testing.T) {
++	// Сервер отдаёт один ключ, а отвечает другим: подтверждение не сойдётся.
++	shown, _ := pq.GenerateServerKey()
++	real, _ := pq.GenerateServerKey()
++	var psk [32]byte
++	inner := fakeServer(t, real, &psk)
++	defer inner.Close()
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/api/v1/pq/server-key" {
++			pub := shown.Public()
++			_ = json.NewEncoder(w).Encode(map[string]string{
++				"x25519":   base64.StdEncoding.EncodeToString(pub.X25519),
++				"mlkem768": base64.StdEncoding.EncodeToString(pub.MLKEM),
++			})
++			return
++		}
++		inner.Config.Handler.ServeHTTP(w, r)
++	}))
++	defer srv.Close()
++
++	err := run([]string{"-api", srv.URL, "-token", testToken, "-user", testUser, "-fingerprint", shown.Public().Fingerprint()}, nil, &bytes.Buffer{})
++	if err == nil || !strings.Contains(err.Error(), "confirmation") {
++		t.Fatalf("подмена ключа не замечена: %v", err)
++	}
++}
+diff --git a/internal/awg/clientconf.go b/internal/awg/clientconf.go
+index 40ef51f..6175452 100644
+--- a/internal/awg/clientconf.go
++++ b/internal/awg/clientconf.go
+@@ -16,8 +16,11 @@ type ClientConfig struct {
+ 	Obfuscation  Obfuscation
+ 	ServerPublic Key
+ 	PresharedKey Key
+-	Endpoint     string
+-	AllowedIPs   []string
++	// PSKFromPQ — PSK не выдаётся сервером: клиент выводит его сам из постквантового обмена,
++	// поэтому в .conf вместо ключа остаётся комментарий-подсказка.
++	PSKFromPQ  bool
++	Endpoint   string
++	AllowedIPs []string
+ 	// Keepalive — интервал PersistentKeepalive в секундах, число или диапазон "25-35".
+ 	Keepalive string
+ }
+@@ -50,7 +53,11 @@ func (c ClientConfig) Render() string {
+ 
+ 	b.WriteString("\n[Peer]\n")
+ 	fmt.Fprintf(&b, "PublicKey = %s\n", c.ServerPublic)
+-	fmt.Fprintf(&b, "PresharedKey = %s\n", c.PresharedKey)
++	if c.PSKFromPQ {
++		b.WriteString("# PresharedKey = <из постквантового обмена: cmd/pqclient впишет его сам>\n")
++	} else {
++		fmt.Fprintf(&b, "PresharedKey = %s\n", c.PresharedKey)
++	}
+ 	fmt.Fprintf(&b, "Endpoint = %s\n", c.Endpoint)
+ 	fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(c.AllowedIPs, ", "))
+ 	if c.Keepalive != "" {
+diff --git a/internal/config/config.go b/internal/config/config.go
+index c61952a..80a28d5 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -19,6 +19,13 @@ type Config struct {
+ 	Postgres    Postgres `yaml:"postgres"`
+ 	AWG         AWG      `yaml:"awg"`
+ 	Xray        Xray     `yaml:"xray"`
++	PQ          PQ       `yaml:"pq"`
++}
++
++// PQ — постквантовый гибридный обмен ключей (X25519 + ML-KEM-768) для PresharedKey AWG.
++type PQ struct {
++	// Enabled=false — эндпоинты /api/v1/pq/... и /users/{id}/pq отвечают 404.
++	Enabled bool `yaml:"enabled" env:"PQ_ENABLED" env-default:"true"`
+ }
+ 
+ // Xray — VLESS + REALITY + XTLS-Vision.
+diff --git a/internal/feature/user/model.go b/internal/feature/user/model.go
+index 727f3d2..0881e95 100644
+--- a/internal/feature/user/model.go
++++ b/internal/feature/user/model.go
+@@ -47,8 +47,15 @@ type AWGPeer struct {
+ 	PrivateKey   awg.Key
+ 	PresharedKey awg.Key
+ 	Address      netip.Prefix
++	// PQCipher — AEAD постквантового обмена, из которого получен PresharedKey; пусто — PSK
++	// сгенерирован сервером случайно и отдаётся в .conf. PQAt — время обмена.
++	PQCipher string
++	PQAt     time.Time
+ }
+ 
++// PQ сообщает, что PresharedKey пира получен из гибридного обмена X25519 + ML-KEM-768.
++func (p AWGPeer) PQ() bool { return p.PQCipher != "" }
++
+ func (p AWGPeer) spec() awg.PeerSpec {
+ 	return awg.PeerSpec{PublicKey: p.PublicKey, PresharedKey: p.PresharedKey, AllowedIP: p.Address}
+ }
+diff --git a/internal/feature/user/pq.go b/internal/feature/user/pq.go
+new file mode 100644
+index 0000000..03e1ada
+--- /dev/null
++++ b/internal/feature/user/pq.go
+@@ -0,0 +1,94 @@
++package user
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/google/uuid"
++
++	"github.com/Sanchir01/vpn/internal/awg"
++	"github.com/Sanchir01/vpn/internal/pq"
++)
++
++// ErrPQDisabled — постквантовый обмен выключен (PQ_ENABLED=false).
++var ErrPQDisabled = errors.New("post-quantum key exchange is disabled")
++
++// PQEnrollInput — сообщение клиента в гибридном обмене X25519 + ML-KEM-768.
++type PQEnrollInput struct {
++	Cipher          string // chacha20-poly1305 (по умолчанию) или aes-256-gcm
++	ClientX25519    []byte
++	MLKEMCiphertext []byte
++}
++
++// PQEnrollResult — ответ сервера. PSK наружу не отдаётся: клиент выводит тот же ключ сам.
++type PQEnrollResult struct {
++	Cipher       pq.Cipher
++	Confirmation []byte
++}
++
++// pqInfo привязывает выведенные ключи к пользователю: тот же обмен нельзя
++// «переиграть» на другого пользователя.
++func pqInfo(id uuid.UUID) []byte { return []byte("user:" + id.String()) }
++
++// PQServerKey возвращает долговременный публичный ключ сервера для гибридного обмена.
++func (s *Service) PQServerKey() (pq.PublicKey, error) {
++	if s.d.PQ == nil {
++		return pq.PublicKey{}, ErrPQDisabled
++	}
++	return s.d.PQ.Public(), nil
++}
++
++// PQEnroll выполняет серверную часть гибридного обмена и заменяет PresharedKey
++// AWG-пира на полученный из него ключ. Ключ сохраняется в БД и сразу применяется
++// в туннеле; повторный вызов выполняет перевыпуск (ротацию) PSK.
++//
++// После вызова .conf пользователя не содержит PresharedKey (его знают только обе стороны
++// обмена), а действующая сессия клиента без нового ключа оборвётся при ближайшем рукопожатии.
++func (s *Service) PQEnroll(ctx context.Context, id uuid.UUID, in PQEnrollInput) (PQEnrollResult, error) {
++	if s.d.PQ == nil {
++		return PQEnrollResult{}, ErrPQDisabled
++	}
++	cipher, err := pq.ParseCipher(in.Cipher)
++	if err != nil {
++		return PQEnrollResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
++	}
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	u, err := s.d.Repo.Get(ctx, id)
++	if err != nil {
++		return PQEnrollResult{}, err
++	}
++	if u.AWG == nil {
++		return PQEnrollResult{}, fmt.Errorf("%w: awg", ErrNoProtocol)
++	}
++
++	keys, confirmation, err := s.d.PQ.Respond(pq.Request{
++		Cipher:          cipher,
++		ClientX25519:    in.ClientX25519,
++		MLKEMCiphertext: in.MLKEMCiphertext,
++	}, pqInfo(id))
++	if err != nil {
++		if errors.Is(err, pq.ErrInvalid) {
++			return PQEnrollResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
++		}
++		return PQEnrollResult{}, err
++	}
++
++	psk := awg.Key(keys.PSK)
++	at := time.Now().UTC()
++	if err := s.d.Repo.SetPQ(ctx, id, psk, string(cipher), at); err != nil {
++		return PQEnrollResult{}, err
++	}
++	u.AWG.PresharedKey, u.AWG.PQCipher, u.AWG.PQAt = psk, string(cipher), at
++	if u.Enabled {
++		if err := s.d.Tunnel.AddPeer(u.AWG.spec()); err != nil {
++			return PQEnrollResult{}, err
++		}
++	}
++	s.d.Log.Info("PSK пира обновлён из постквантового обмена", "user", id, "cipher", cipher)
++	return PQEnrollResult{Cipher: cipher, Confirmation: confirmation}, nil
++}
+diff --git a/internal/feature/user/pq_test.go b/internal/feature/user/pq_test.go
+new file mode 100644
+index 0000000..06262a1
+--- /dev/null
++++ b/internal/feature/user/pq_test.go
+@@ -0,0 +1,134 @@
++package user
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/Sanchir01/vpn/internal/awg"
++	"github.com/Sanchir01/vpn/internal/pq"
++)
++
++// specTunnel запоминает последнюю PeerSpec, применённую к туннелю.
++type specTunnel struct {
++	*awg.NoopTunnel
++	last map[awg.Key]awg.PeerSpec
++}
++
++func (t *specTunnel) AddPeer(p awg.PeerSpec) error {
++	t.last[p.PublicKey] = p
++	return t.NoopTunnel.AddPeer(p)
++}
++
++func newPQFixture(t *testing.T) (fixture, *specTunnel, pq.PublicKey) {
++	t.Helper()
++	f := newFixture(t)
++	key, err := pq.GenerateServerKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	st := &specTunnel{NoopTunnel: f.tunnel, last: map[awg.Key]awg.PeerSpec{}}
++	f.svc.d.PQ, f.svc.d.Tunnel = key, st
++	return f, st, key.Public()
++}
++
++func TestPQEnrollReplacesPSK(t *testing.T) {
++	ctx := context.Background()
++	f, tun, pub := newPQFixture(t)
++	u, err := f.svc.Create(ctx, CreateInput{Name: "laptop", Protocols: []Protocol{AWG}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	oldPSK := u.AWG.PresharedKey
++	if u.AWG.PQ() {
++		t.Fatal("новый пир не должен быть PQ")
++	}
++	if conf, _ := f.svc.AWGConfig(ctx, u.ID); !strings.Contains(conf, "\nPresharedKey = "+oldPSK.String()) {
++		t.Fatalf("до обмена в .conf должен быть случайный PSK:\n%s", conf)
++	}
++
++	for _, cipher := range pq.Ciphers() {
++		req, keys, err := pq.Initiate(pub, pqInfo(u.ID), cipher)
++		if err != nil {
++			t.Fatal(err)
++		}
++		res, err := f.svc.PQEnroll(ctx, u.ID, PQEnrollInput{
++			Cipher: string(cipher), ClientX25519: req.ClientX25519, MLKEMCiphertext: req.MLKEMCiphertext,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := keys.VerifyConfirmation(res.Confirmation); err != nil {
++			t.Fatalf("%s: %v", cipher, err)
++		}
++
++		got, _ := f.svc.Get(ctx, u.ID)
++		if !got.AWG.PQ() || got.AWG.PQCipher != string(cipher) || got.AWG.PQAt.IsZero() {
++			t.Fatalf("%s: пир не помечен как PQ: %+v", cipher, got.AWG)
++		}
++		if got.AWG.PresharedKey != awg.Key(keys.PSK) || got.AWG.PresharedKey == oldPSK {
++			t.Fatalf("%s: PSK в БД не равен выведенному клиентом", cipher)
++		}
++		if tun.last[got.AWG.PublicKey].PresharedKey != awg.Key(keys.PSK) {
++			t.Fatalf("%s: новый PSK не применён в туннеле", cipher)
++		}
++		oldPSK = got.AWG.PresharedKey // следующая итерация — ротация
++	}
++
++	conf, err := f.svc.AWGConfig(ctx, u.ID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(conf, "\nPresharedKey = ") || strings.Contains(conf, oldPSK.String()) {
++		t.Fatalf("PQ-ключ не должен попадать в .conf:\n%s", conf)
++	}
++}
++
++func TestPQEnrollRejectsBadRequests(t *testing.T) {
++	ctx := context.Background()
++	f, _, pub := newPQFixture(t)
++	both, _ := f.svc.Create(ctx, CreateInput{Name: "both"})
++	vlessOnly, _ := f.svc.Create(ctx, CreateInput{Name: "vless", Protocols: []Protocol{VLESS}})
++	req, _, _ := pq.Initiate(pub, pqInfo(both.ID), pq.ChaCha20Poly1305)
++	good := PQEnrollInput{ClientX25519: req.ClientX25519, MLKEMCiphertext: req.MLKEMCiphertext}
++
++	if _, err := f.svc.PQEnroll(ctx, vlessOnly.ID, good); !errors.Is(err, ErrNoProtocol) {
++		t.Errorf("пользователь без AWG: %v", err)
++	}
++	bad := good
++	bad.Cipher = "rot13"
++	if _, err := f.svc.PQEnroll(ctx, both.ID, bad); !errors.Is(err, ErrInvalidInput) {
++		t.Errorf("неизвестный шифр: %v", err)
++	}
++	bad = good
++	bad.MLKEMCiphertext = bad.MLKEMCiphertext[:10]
++	if _, err := f.svc.PQEnroll(ctx, both.ID, bad); !errors.Is(err, ErrInvalidInput) {
++		t.Errorf("короткий шифртекст: %v", err)
++	}
++	if got, _ := f.svc.Get(ctx, both.ID); got.AWG.PQ() {
++		t.Fatal("после отказа пир не должен стать PQ")
++	}
++
++	// Обмен, привязанный к одному пользователю, нельзя «переиграть» на другого:
++	// подтверждение не сойдётся, клиент увидит это и не поставит ключ.
++	other, _ := f.svc.Create(ctx, CreateInput{Name: "other", Protocols: []Protocol{AWG}})
++	req2, keys2, _ := pq.Initiate(pub, pqInfo(both.ID), pq.ChaCha20Poly1305)
++	res, err := f.svc.PQEnroll(ctx, other.ID, PQEnrollInput{ClientX25519: req2.ClientX25519, MLKEMCiphertext: req2.MLKEMCiphertext})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := keys2.VerifyConfirmation(res.Confirmation); !errors.Is(err, pq.ErrConfirmation) {
++		t.Fatalf("обмен другого пользователя принят: %v", err)
++	}
++}
++
++func TestPQDisabled(t *testing.T) {
++	f := newFixture(t)
++	if _, err := f.svc.PQServerKey(); !errors.Is(err, ErrPQDisabled) {
++		t.Fatalf("PQServerKey: %v", err)
++	}
++	if _, err := f.svc.PQEnroll(context.Background(), [16]byte{}, PQEnrollInput{}); !errors.Is(err, ErrPQDisabled) {
++		t.Fatalf("PQEnroll: %v", err)
++	}
++}
+diff --git a/internal/feature/user/service.go b/internal/feature/user/service.go
+index e20abd8..b7e83ad 100644
+--- a/internal/feature/user/service.go
++++ b/internal/feature/user/service.go
+@@ -16,6 +16,7 @@ import (
+ 
+ 	"github.com/Sanchir01/vpn/internal/awg"
+ 	"github.com/Sanchir01/vpn/internal/ipam"
++	"github.com/Sanchir01/vpn/internal/pq"
+ 	"github.com/Sanchir01/vpn/internal/xray"
+ )
+ 
+@@ -34,6 +35,8 @@ type Repo interface {
+ 	Delete(ctx context.Context, id uuid.UUID) error
+ 	// TouchLastSeen сдвигает last_seen вперёд (назад — никогда).
+ 	TouchLastSeen(ctx context.Context, seen map[uuid.UUID]time.Time) error
++	// SetPQ заменяет PresharedKey AWG-пира ключом из постквантового обмена.
++	SetPQ(ctx context.Context, userID uuid.UUID, psk awg.Key, cipher string, at time.Time) error
+ }
+ 
+ // AWGProfile — общая для всех клиентов часть AWG-конфига.
+@@ -54,6 +57,8 @@ type Deps struct {
+ 	Pool   *ipam.Pool
+ 	AWG    AWGProfile
+ 	VLESS  xray.LinkParams
++	// PQ — долговременный гибридный ключ сервера; nil — постквантовый обмен выключен.
++	PQ *pq.ServerKey
+ 	// DefaultProtocols — что создаётся, если в запросе протоколы не указаны.
+ 	DefaultProtocols []Protocol
+ 	Log              *slog.Logger
+@@ -210,6 +215,7 @@ func (s *Service) AWGConfig(ctx context.Context, id uuid.UUID) (string, error) {
+ 		Obfuscation:  p.Obfuscation,
+ 		ServerPublic: p.ServerPublic,
+ 		PresharedKey: u.AWG.PresharedKey,
++		PSKFromPQ:    u.AWG.PQ(),
+ 		Endpoint:     p.Endpoint,
+ 		AllowedIPs:   p.AllowedIPs,
+ 		Keepalive:    p.Keepalive,
+diff --git a/internal/feature/user/service_test.go b/internal/feature/user/service_test.go
+index bef9644..1ad9731 100644
+--- a/internal/feature/user/service_test.go
++++ b/internal/feature/user/service_test.go
+@@ -95,6 +95,20 @@ func (r *memRepo) Delete(_ context.Context, id uuid.UUID) error {
+ 	return nil
+ }
+ 
++func (r *memRepo) SetPQ(_ context.Context, id uuid.UUID, psk awg.Key, cipher string, at time.Time) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	u, ok := r.users[id]
++	if !ok || u.AWG == nil {
++		return ErrNoProtocol
++	}
++	p := *u.AWG
++	p.PresharedKey, p.PQCipher, p.PQAt = psk, cipher, at
++	u.AWG = &p
++	r.users[id] = u
++	return nil
++}
++
+ func (r *memRepo) TouchLastSeen(_ context.Context, seen map[uuid.UUID]time.Time) error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+diff --git a/internal/httpserver/server.go b/internal/httpserver/server.go
+index 9bb352a..f9b7ad9 100644
+--- a/internal/httpserver/server.go
++++ b/internal/httpserver/server.go
+@@ -5,6 +5,7 @@ import (
+ 	"context"
+ 	"crypto/subtle"
+ 	_ "embed"
++	"encoding/base64"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -18,6 +19,7 @@ import (
+ 
+ 	"github.com/Sanchir01/vpn/internal/feature/user"
+ 	"github.com/Sanchir01/vpn/internal/ipam"
++	"github.com/Sanchir01/vpn/internal/pq"
+ )
+ 
+ // UserService — то, что API использует из user.Service.
+@@ -30,6 +32,8 @@ type UserService interface {
+ 	AWGConfig(ctx context.Context, id uuid.UUID) (string, error)
+ 	VLESSLinks(ctx context.Context, id uuid.UUID) ([]string, error)
+ 	Stats(ctx context.Context, id uuid.UUID) (user.Stats, error)
++	PQServerKey() (pq.PublicKey, error)
++	PQEnroll(ctx context.Context, id uuid.UUID, in user.PQEnrollInput) (user.PQEnrollResult, error)
+ }
+ 
+ type handler struct {
+@@ -69,6 +73,8 @@ func New(svc UserService, token, label string, log *slog.Logger) http.Handler {
+ 	api.HandleFunc("GET /api/v1/users/{id}/awg", h.awgConfig)
+ 	api.HandleFunc("GET /api/v1/users/{id}/vless", h.vlessLink)
+ 	api.HandleFunc("GET /api/v1/users/{id}/stats", h.stats)
++	api.HandleFunc("GET /api/v1/pq/server-key", h.pqServerKey)
++	api.HandleFunc("POST /api/v1/users/{id}/pq", h.pqEnroll)
+ 
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+@@ -105,6 +111,10 @@ type userDTO struct {
+ type awgDTO struct {
+ 	Address   string `json:"address"`
+ 	PublicKey string `json:"public_key"`
++	// PQ — PresharedKey получен из гибридного обмена X25519 + ML-KEM-768 (в .conf его нет).
++	PQ       bool       `json:"pq"`
++	PQCipher string     `json:"pq_cipher,omitempty"`
++	PQAt     *time.Time `json:"pq_at,omitempty"`
+ }
+ 
+ type vlessDTO struct {
+@@ -115,6 +125,10 @@ func toDTO(u user.User) userDTO {
+ 	d := userDTO{ID: u.ID, Name: u.Name, Enabled: u.Enabled, CreatedAt: u.CreatedAt, LastSeen: u.LastSeen}
+ 	if u.AWG != nil {
+ 		d.AWG = &awgDTO{Address: u.AWG.Address.String(), PublicKey: u.AWG.PublicKey.String()}
++		if u.AWG.PQ() {
++			at := u.AWG.PQAt
++			d.AWG.PQ, d.AWG.PQCipher, d.AWG.PQAt = true, u.AWG.PQCipher, &at
++		}
+ 	}
+ 	if u.VLESS != nil {
+ 		d.VLESS = &vlessDTO{UUID: u.VLESS.UUID}
+@@ -291,6 +305,65 @@ func (h *handler) stats(w http.ResponseWriter, r *http.Request) {
+ 	writeJSON(w, http.StatusOK, d)
+ }
+ 
++// pqServerKey отдаёт долговременный публичный ключ сервера для гибридного обмена.
++// Клиент обязан сверить fingerprint с тем, что сервер пишет в лог при старте.
++func (h *handler) pqServerKey(w http.ResponseWriter, _ *http.Request) {
++	pub, err := h.svc.PQServerKey()
++	if err != nil {
++		h.fail(w, err)
++		return
++	}
++	ciphers := make([]string, 0, 2)
++	for _, c := range pq.Ciphers() {
++		ciphers = append(ciphers, string(c))
++	}
++	writeJSON(w, http.StatusOK, map[string]any{
++		"version":     pq.Version,
++		"kem":         "X25519+ML-KEM-768",
++		"kdf":         "HKDF-SHA-384",
++		"ciphers":     ciphers,
++		"x25519":      base64.StdEncoding.EncodeToString(pub.X25519),
++		"mlkem768":    base64.StdEncoding.EncodeToString(pub.MLKEM),
++		"fingerprint": pub.Fingerprint(),
++	})
++}
++
++// pqEnroll принимает сообщение клиента (эфемерный X25519 + шифртекст ML-KEM-768),
++// выводит из него PresharedKey пира и возвращает подтверждение. Сам ключ не передаётся.
++func (h *handler) pqEnroll(w http.ResponseWriter, r *http.Request) {
++	id, ok := pathID(w, r)
++	if !ok {
++		return
++	}
++	var req struct {
++		Cipher          string `json:"cipher"`
++		ClientX25519    string `json:"client_x25519"`
++		MLKEMCiphertext string `json:"mlkem_ciphertext"`
++	}
++	if !decode(w, r, &req) {
++		return
++	}
++	x, err := base64.StdEncoding.DecodeString(req.ClientX25519)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, `field "client_x25519" must be base64`)
++		return
++	}
++	ct, err := base64.StdEncoding.DecodeString(req.MLKEMCiphertext)
++	if err != nil {
++		writeError(w, http.StatusBadRequest, `field "mlkem_ciphertext" must be base64`)
++		return
++	}
++	res, err := h.svc.PQEnroll(r.Context(), id, user.PQEnrollInput{Cipher: req.Cipher, ClientX25519: x, MLKEMCiphertext: ct})
++	if err != nil {
++		h.fail(w, err)
++		return
++	}
++	writeJSON(w, http.StatusOK, map[string]string{
++		"cipher":       string(res.Cipher),
++		"confirmation": base64.StdEncoding.EncodeToString(res.Confirmation),
++	})
++}
++
+ func (h *handler) writeQR(w http.ResponseWriter, text string) {
+ 	png, err := qrcode.Encode(text, qrcode.Medium, 512)
+ 	if err != nil {
+@@ -309,7 +382,7 @@ func (h *handler) fail(w http.ResponseWriter, err error) {
+ 		writeError(w, http.StatusNotFound, err.Error())
+ 	case errors.Is(err, user.ErrInvalidInput):
+ 		writeError(w, http.StatusBadRequest, err.Error())
+-	case errors.Is(err, user.ErrNoProtocol):
++	case errors.Is(err, user.ErrNoProtocol), errors.Is(err, user.ErrPQDisabled):
+ 		writeError(w, http.StatusNotFound, err.Error())
+ 	case errors.Is(err, ipam.ErrExhausted), errors.Is(err, user.ErrAddressTaken):
+ 		writeError(w, http.StatusConflict, err.Error())
+diff --git a/internal/httpserver/server_test.go b/internal/httpserver/server_test.go
+index 8755a8b..5d98cb9 100644
+--- a/internal/httpserver/server_test.go
++++ b/internal/httpserver/server_test.go
+@@ -2,6 +2,7 @@ package httpserver
+ 
+ import (
+ 	"context"
++	"encoding/base64"
+ 	"encoding/json"
+ 	"fmt"
+ 	"log/slog"
+@@ -14,10 +15,13 @@ import (
+ 	"github.com/google/uuid"
+ 
+ 	"github.com/Sanchir01/vpn/internal/feature/user"
++	"github.com/Sanchir01/vpn/internal/pq"
+ )
+ 
+ type fakeSvc struct {
+ 	users map[uuid.UUID]user.User
++	pq    *pq.ServerKey // nil — PQ выключен
++	psk   [pq.PSKSize]byte
+ }
+ 
+ func (f *fakeSvc) Create(_ context.Context, in user.CreateInput) (user.User, error) {
+@@ -82,6 +86,32 @@ func (f *fakeSvc) Stats(context.Context, uuid.UUID) (user.Stats, error) {
+ 
+ const token = "secret"
+ 
++func (f *fakeSvc) PQServerKey() (pq.PublicKey, error) {
++	if f.pq == nil {
++		return pq.PublicKey{}, user.ErrPQDisabled
++	}
++	return f.pq.Public(), nil
++}
++
++func (f *fakeSvc) PQEnroll(_ context.Context, id uuid.UUID, in user.PQEnrollInput) (user.PQEnrollResult, error) {
++	if f.pq == nil {
++		return user.PQEnrollResult{}, user.ErrPQDisabled
++	}
++	if _, ok := f.users[id]; !ok {
++		return user.PQEnrollResult{}, user.ErrNotFound
++	}
++	cipher, err := pq.ParseCipher(in.Cipher)
++	if err != nil {
++		return user.PQEnrollResult{}, fmt.Errorf("%w: %v", user.ErrInvalidInput, err)
++	}
++	keys, conf, err := f.pq.Respond(pq.Request{Cipher: cipher, ClientX25519: in.ClientX25519, MLKEMCiphertext: in.MLKEMCiphertext}, []byte(id.String()))
++	if err != nil {
++		return user.PQEnrollResult{}, fmt.Errorf("%w: %v", user.ErrInvalidInput, err)
++	}
++	f.psk = keys.PSK
++	return user.PQEnrollResult{Cipher: cipher, Confirmation: conf}, nil
++}
++
+ func do(t *testing.T, h http.Handler, method, path, body string, auth bool) *httptest.ResponseRecorder {
+ 	t.Helper()
+ 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+@@ -186,3 +216,90 @@ func TestConfName(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestPQAPI(t *testing.T) {
++	key, err := pq.GenerateServerKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	svc := &fakeSvc{users: map[uuid.UUID]user.User{}, pq: key}
++	h := New(svc, token, "", slog.New(slog.DiscardHandler))
++
++	if rec := do(t, h, "GET", "/api/v1/pq/server-key", "", false); rec.Code != 401 {
++		t.Fatalf("server-key без токена = %d, want 401", rec.Code)
++	}
++	rec := do(t, h, "GET", "/api/v1/pq/server-key", "", true)
++	if rec.Code != 200 {
++		t.Fatalf("server-key = %d %s", rec.Code, rec.Body)
++	}
++	var sk struct {
++		X25519, Mlkem768, Fingerprint string
++		Ciphers                       []string
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &sk); err != nil {
++		t.Fatal(err)
++	}
++	x, _ := base64.StdEncoding.DecodeString(sk.X25519)
++	m, _ := base64.StdEncoding.DecodeString(sk.Mlkem768)
++	pub, err := pq.ParsePublicKey(x, m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if pub.Fingerprint() != sk.Fingerprint || len(sk.Ciphers) != 2 {
++		t.Fatalf("server-key: %+v", sk)
++	}
++
++	u, _ := svc.Create(context.Background(), user.CreateInput{Name: "laptop"})
++	path := "/api/v1/users/" + u.ID.String() + "/pq"
++
++	for _, cipher := range []string{"", "chacha20-poly1305", "aes-256-gcm"} {
++		c, _ := pq.ParseCipher(cipher)
++		req, keys, err := pq.Initiate(pub, []byte(u.ID.String()), c)
++		if err != nil {
++			t.Fatal(err)
++		}
++		body, _ := json.Marshal(map[string]string{
++			"cipher":           cipher,
++			"client_x25519":    base64.StdEncoding.EncodeToString(req.ClientX25519),
++			"mlkem_ciphertext": base64.StdEncoding.EncodeToString(req.MLKEMCiphertext),
++		})
++		rec := do(t, h, "POST", path, string(body), true)
++		if rec.Code != 200 {
++			t.Fatalf("pq (%q) = %d %s", cipher, rec.Code, rec.Body)
++		}
++		var res struct{ Cipher, Confirmation string }
++		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
++			t.Fatal(err)
++		}
++		if res.Cipher != string(c) || strings.Contains(rec.Body.String(), base64.StdEncoding.EncodeToString(keys.PSK[:])) {
++			t.Fatalf("ответ: %s", rec.Body)
++		}
++		conf, _ := base64.StdEncoding.DecodeString(res.Confirmation)
++		if err := keys.VerifyConfirmation(conf); err != nil {
++			t.Fatalf("подтверждение (%q): %v", cipher, err)
++		}
++		if svc.psk != keys.PSK {
++			t.Fatal("PSK на сервере не совпал с клиентским")
++		}
++	}
++
++	for name, c := range map[string]struct {
++		path, body string
++		want       int
++	}{
++		"not base64":     {path, `{"client_x25519":"!!","mlkem_ciphertext":""}`, 400},
++		"bad lengths":    {path, `{"client_x25519":"AAAA","mlkem_ciphertext":"AAAA"}`, 400},
++		"unknown cipher": {path, `{"cipher":"rc4","client_x25519":"AAAA","mlkem_ciphertext":"AAAA"}`, 400},
++		"unknown field":  {path, `{"foo":1}`, 400},
++		"unknown user":   {"/api/v1/users/" + uuid.NewString() + "/pq", `{"client_x25519":"AAAA","mlkem_ciphertext":"AAAA"}`, 404},
++	} {
++		if rec := do(t, h, "POST", c.path, c.body, true); rec.Code != c.want {
++			t.Errorf("%s: = %d, want %d: %s", name, rec.Code, c.want, rec.Body)
++		}
++	}
++
++	off := New(&fakeSvc{users: map[uuid.UUID]user.User{}}, token, "", slog.New(slog.DiscardHandler))
++	if rec := do(t, off, "GET", "/api/v1/pq/server-key", "", true); rec.Code != 404 {
++		t.Fatalf("PQ выключен: server-key = %d, want 404", rec.Code)
++	}
++}
+diff --git a/internal/pq/aead.go b/internal/pq/aead.go
+new file mode 100644
+index 0000000..022e6b0
+--- /dev/null
++++ b/internal/pq/aead.go
+@@ -0,0 +1,81 @@
++package pq
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/rand"
++	"fmt"
++
++	"golang.org/x/crypto/chacha20poly1305"
++)
++
++// Cipher — AEAD, которым защищено подтверждение обмена.
++type Cipher string
++
++const (
++	ChaCha20Poly1305 Cipher = "chacha20-poly1305"
++	AES256GCM        Cipher = "aes-256-gcm"
++)
++
++// Ciphers — поддерживаемые шифры, по умолчанию первый.
++func Ciphers() []Cipher { return []Cipher{ChaCha20Poly1305, AES256GCM} }
++
++// ParseCipher разбирает имя шифра; пустая строка — ChaCha20-Poly1305.
++func ParseCipher(s string) (Cipher, error) {
++	if s == "" {
++		return ChaCha20Poly1305, nil
++	}
++	c := Cipher(s)
++	if err := c.validate(); err != nil {
++		return "", err
++	}
++	return c, nil
++}
++
++func (c Cipher) validate() error {
++	switch c {
++	case ChaCha20Poly1305, AES256GCM:
++		return nil
++	}
++	return fmt.Errorf("%w: unknown cipher %q", ErrInvalid, string(c))
++}
++
++func (c Cipher) aead(key []byte) (cipher.AEAD, error) {
++	switch c {
++	case ChaCha20Poly1305:
++		return chacha20poly1305.New(key)
++	case AES256GCM:
++		b, err := aes.NewCipher(key)
++		if err != nil {
++			return nil, err
++		}
++		return cipher.NewGCM(b)
++	}
++	return nil, c.validate()
++}
++
++// Seal шифрует plaintext ключом key (32 байта). Результат: nonce ‖ шифртекст ‖ тег.
++// Nonce случайный, 96 бит: для единичных сообщений обмена этого достаточно.
++func Seal(c Cipher, key, plaintext, aad []byte) ([]byte, error) {
++	a, err := c.aead(key)
++	if err != nil {
++		return nil, err
++	}
++	nonce := make([]byte, a.NonceSize(), a.NonceSize()+len(plaintext)+a.Overhead())
++	if _, err := rand.Read(nonce); err != nil {
++		return nil, fmt.Errorf("pq: nonce: %w", err)
++	}
++	return a.Seal(nonce, nonce, plaintext, aad), nil
++}
++
++// Open — обратная операция к Seal.
++func Open(c Cipher, key, sealed, aad []byte) ([]byte, error) {
++	a, err := c.aead(key)
++	if err != nil {
++		return nil, err
++	}
++	if len(sealed) < a.NonceSize()+a.Overhead() {
++		return nil, fmt.Errorf("%w: sealed message too short", ErrInvalid)
++	}
++	return a.Open(nil, sealed[:a.NonceSize()], sealed[a.NonceSize():], aad)
++}
+diff --git a/internal/pq/hybrid.go b/internal/pq/hybrid.go
+new file mode 100644
+index 0000000..0cdfa0f
+--- /dev/null
++++ b/internal/pq/hybrid.go
+@@ -0,0 +1,260 @@
++// Package pq — постквантовый гибридный обмен ключами для VPN.
++//
++// Схема: X25519 + ML-KEM-768 (FIPS 203), оба общих секрета смешиваются через
++// HKDF-SHA-384. Результат — 32-байтовый ключ, который кладётся в PresharedKey
++// пира AmneziaWG. WireGuard подмешивает PSK в Noise-рукопожатие, поэтому трафик,
++// записанный сегодня, не расшифруется будущим квантовым компьютером, даже если
++// он сломает Curve25519: для этого нужно сломать ещё и ML-KEM.
++//
++// Гибрид безопасен, пока стоек хотя бы один из двух компонентов.
++//
++// Протокол (клиент знает долговременный публичный ключ сервера):
++//
++//	клиент: eph ← X25519.Generate; ssX = X25519(eph, srvX); (ssPQ, ct) = ML-KEM.Encaps(srvKEM)
++//	клиент → сервер: eph.Public, ct, cipher
++//	сервер: ssX = X25519(srvX, eph.Public); ssPQ = ML-KEM.Decaps(ct)
++//	оба:    prk = HKDF-Extract(SHA-384, salt=label, ikm=ssPQ ‖ ssX)
++//	        psk, confirm = HKDF-Expand(prk, label ‖ transcript)
++//	сервер → клиент: AEAD(confirm, "server confirm", aad=transcript)
++//
++// transcript — SHA-384 от всех публичных значений обмена, контекста и шифра,
++// поэтому подмена любого поля даёт другие ключи, а подтверждение не сойдётся.
++// AEAD в подтверждении — ChaCha20-Poly1305 или AES-256-GCM по выбору клиента.
++package pq
++
++import (
++	"crypto/ecdh"
++	"crypto/hkdf"
++	"crypto/mlkem"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/sha512"
++	"encoding/binary"
++	"encoding/hex"
++	"errors"
++	"fmt"
++)
++
++// Version — метка версии протокола; входит в salt и transcript.
++const Version = "vpn-pq/v1"
++
++const (
++	X25519Size          = 32
++	MLKEMPublicSize     = mlkem.EncapsulationKeySize768
++	MLKEMCiphertextSize = mlkem.CiphertextSize768
++	MLKEMSeedSize       = mlkem.SeedSize
++	// PSKSize — размер PresharedKey AmneziaWG/WireGuard.
++	PSKSize = 32
++)
++
++var (
++	// ErrInvalid — вход обмена некорректен (длина, точка малого порядка и т. п.).
++	ErrInvalid = errors.New("pq: invalid input")
++	// ErrConfirmation — подтверждение сервера не прошло: ключи у сторон разные.
++	ErrConfirmation = errors.New("pq: key confirmation failed")
++)
++
++// PublicKey — долговременный публичный ключ сервера.
++type PublicKey struct {
++	X25519 []byte // 32 байта
++	MLKEM  []byte // ML-KEM-768 encapsulation key, 1184 байта
++}
++
++// ParsePublicKey проверяет размеры и валидность обеих частей ключа.
++func ParsePublicKey(x25519, mlkemKey []byte) (PublicKey, error) {
++	if _, err := ecdh.X25519().NewPublicKey(x25519); err != nil {
++		return PublicKey{}, fmt.Errorf("%w: x25519 public key: %v", ErrInvalid, err)
++	}
++	if _, err := mlkem.NewEncapsulationKey768(mlkemKey); err != nil {
++		return PublicKey{}, fmt.Errorf("%w: ml-kem public key: %v", ErrInvalid, err)
++	}
++	return PublicKey{X25519: append([]byte(nil), x25519...), MLKEM: append([]byte(nil), mlkemKey...)}, nil
++}
++
++// Fingerprint — SHA-256 от обеих частей ключа в hex. Администратор сверяет его
++// с тем, что показал сервер при старте, чтобы клиент не принял чужой ключ.
++func (p PublicKey) Fingerprint() string {
++	h := sha256.New()
++	h.Write([]byte(Version + " public key"))
++	writeField(h, p.X25519)
++	writeField(h, p.MLKEM)
++	return hex.EncodeToString(h.Sum(nil))
++}
++
++// ServerKey — долговременная гибридная ключевая пара сервера.
++type ServerKey struct {
++	x   *ecdh.PrivateKey
++	kem *mlkem.DecapsulationKey768
++}
++
++// GenerateServerKey создаёт новую пару X25519 + ML-KEM-768.
++func GenerateServerKey() (*ServerKey, error) {
++	x, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		return nil, fmt.Errorf("pq: generate x25519: %w", err)
++	}
++	kem, err := mlkem.GenerateKey768()
++	if err != nil {
++		return nil, fmt.Errorf("pq: generate ml-kem: %w", err)
++	}
++	return &ServerKey{x: x, kem: kem}, nil
++}
++
++// ServerKeyFromBytes восстанавливает пару из приватного X25519 (32 байта)
++// и seed ML-KEM (64 байта, формат FIPS 203 d‖z).
++func ServerKeyFromBytes(x25519Private, mlkemSeed []byte) (*ServerKey, error) {
++	x, err := ecdh.X25519().NewPrivateKey(x25519Private)
++	if err != nil {
++		return nil, fmt.Errorf("%w: x25519 private key: %v", ErrInvalid, err)
++	}
++	kem, err := mlkem.NewDecapsulationKey768(mlkemSeed)
++	if err != nil {
++		return nil, fmt.Errorf("%w: ml-kem seed: %v", ErrInvalid, err)
++	}
++	return &ServerKey{x: x, kem: kem}, nil
++}
++
++// Bytes возвращает секретные части для хранения: приватный X25519 и seed ML-KEM.
++func (k *ServerKey) Bytes() (x25519Private, mlkemSeed []byte) {
++	return k.x.Bytes(), k.kem.Bytes()
++}
++
++// Public возвращает публичный ключ сервера.
++func (k *ServerKey) Public() PublicKey {
++	return PublicKey{X25519: k.x.PublicKey().Bytes(), MLKEM: k.kem.EncapsulationKey().Bytes()}
++}
++
++// Request — сообщение клиента серверу.
++type Request struct {
++	Cipher          Cipher
++	ClientX25519    []byte // эфемерный публичный ключ клиента, 32 байта
++	MLKEMCiphertext []byte // 1088 байт
++}
++
++// Keys — результат обмена. PSK идёт в PresharedKey пира.
++type Keys struct {
++	PSK        [PSKSize]byte
++	cipher     Cipher
++	confirm    [32]byte
++	transcript []byte
++}
++
++// Initiate — сторона клиента. info привязывает ключи к контексту (например, ID пользователя).
++func Initiate(server PublicKey, info []byte, c Cipher) (Request, *Keys, error) {
++	if err := c.validate(); err != nil {
++		return Request{}, nil, err
++	}
++	srvX, err := ecdh.X25519().NewPublicKey(server.X25519)
++	if err != nil {
++		return Request{}, nil, fmt.Errorf("%w: server x25519: %v", ErrInvalid, err)
++	}
++	ek, err := mlkem.NewEncapsulationKey768(server.MLKEM)
++	if err != nil {
++		return Request{}, nil, fmt.Errorf("%w: server ml-kem: %v", ErrInvalid, err)
++	}
++	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		return Request{}, nil, fmt.Errorf("pq: generate ephemeral: %w", err)
++	}
++	ssX, err := eph.ECDH(srvX)
++	if err != nil {
++		return Request{}, nil, fmt.Errorf("%w: x25519: %v", ErrInvalid, err)
++	}
++	ssPQ, ct := ek.Encapsulate()
++
++	req := Request{Cipher: c, ClientX25519: eph.PublicKey().Bytes(), MLKEMCiphertext: ct}
++	keys, err := derive(ssPQ, ssX, server, req, info)
++	return req, keys, err
++}
++
++// Respond — сторона сервера. Возвращает ключи и подтверждение для клиента.
++func (k *ServerKey) Respond(req Request, info []byte) (*Keys, []byte, error) {
++	if err := req.Cipher.validate(); err != nil {
++		return nil, nil, err
++	}
++	if len(req.MLKEMCiphertext) != MLKEMCiphertextSize {
++		return nil, nil, fmt.Errorf("%w: ml-kem ciphertext must be %d bytes", ErrInvalid, MLKEMCiphertextSize)
++	}
++	cliX, err := ecdh.X25519().NewPublicKey(req.ClientX25519)
++	if err != nil {
++		return nil, nil, fmt.Errorf("%w: client x25519: %v", ErrInvalid, err)
++	}
++	ssX, err := k.x.ECDH(cliX)
++	if err != nil {
++		return nil, nil, fmt.Errorf("%w: x25519: %v", ErrInvalid, err)
++	}
++	// Повреждённый шифртекст ML-KEM не даёт ошибки (implicit rejection): ключ просто
++	// получится другим, и клиент увидит это по подтверждению.
++	ssPQ, err := k.kem.Decapsulate(req.MLKEMCiphertext)
++	if err != nil {
++		return nil, nil, fmt.Errorf("%w: ml-kem: %v", ErrInvalid, err)
++	}
++	keys, err := derive(ssPQ, ssX, k.Public(), req, info)
++	if err != nil {
++		return nil, nil, err
++	}
++	conf, err := keys.confirmation()
++	if err != nil {
++		return nil, nil, err
++	}
++	return keys, conf, nil
++}
++
++// VerifyConfirmation (клиент) проверяет, что сервер получил те же ключи.
++func (k *Keys) VerifyConfirmation(conf []byte) error {
++	pt, err := Open(k.cipher, k.confirm[:], conf, k.transcript)
++	if err != nil || string(pt) != confirmText {
++		return ErrConfirmation
++	}
++	return nil
++}
++
++const confirmText = Version + " server confirm"
++
++func (k *Keys) confirmation() ([]byte, error) {
++	return Seal(k.cipher, k.confirm[:], []byte(confirmText), k.transcript)
++}
++
++// derive смешивает оба секрета: ключ безопасен, пока цел хотя бы один из них.
++func derive(ssPQ, ssX []byte, server PublicKey, req Request, info []byte) (*Keys, error) {
++	th := sha512.New384()
++	th.Write([]byte(Version + " transcript"))
++	writeField(th, info)
++	writeField(th, []byte(req.Cipher))
++	writeField(th, server.X25519)
++	writeField(th, server.MLKEM)
++	writeField(th, req.ClientX25519)
++	writeField(th, req.MLKEMCiphertext)
++	transcript := th.Sum(nil)
++
++	ikm := make([]byte, 0, len(ssPQ)+len(ssX))
++	ikm = append(ikm, ssPQ...) // порядок как в X25519MLKEM768 из TLS: сначала ML-KEM
++	ikm = append(ikm, ssX...)
++	prk, err := hkdf.Extract(sha512.New384, ikm, []byte(Version+" hybrid X25519+ML-KEM-768"))
++	if err != nil {
++		return nil, fmt.Errorf("pq: hkdf extract: %w", err)
++	}
++
++	k := &Keys{cipher: req.Cipher, transcript: transcript}
++	for _, o := range []struct {
++		label string
++		dst   []byte
++	}{{"psk", k.PSK[:]}, {"confirm", k.confirm[:]}} {
++		out, err := hkdf.Expand(sha512.New384, prk, Version+" "+o.label+string(transcript), len(o.dst))
++		if err != nil {
++			return nil, fmt.Errorf("pq: hkdf expand: %w", err)
++		}
++		copy(o.dst, out)
++	}
++	return k, nil
++}
++
++type byteWriter interface{ Write([]byte) (int, error) }
++
++// writeField пишет поле с префиксом длины — разные разбиения не дадут одинаковый хеш.
++func writeField(w byteWriter, b []byte) {
++	var l [4]byte
++	binary.BigEndian.PutUint32(l[:], uint32(len(b)))
++	_, _ = w.Write(l[:])
++	_, _ = w.Write(b)
++}
+diff --git a/internal/pq/hybrid_test.go b/internal/pq/hybrid_test.go
+new file mode 100644
+index 0000000..5d32ac9
+--- /dev/null
++++ b/internal/pq/hybrid_test.go
+@@ -0,0 +1,211 @@
++package pq
++
++import (
++	"bytes"
++	"encoding/hex"
++	"errors"
++	"testing"
++)
++
++func TestHandshakeBothCiphers(t *testing.T) {
++	srv, err := GenerateServerKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, c := range Ciphers() {
++		t.Run(string(c), func(t *testing.T) {
++			req, ck, err := Initiate(srv.Public(), []byte("user-1"), c)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(req.ClientX25519) != X25519Size || len(req.MLKEMCiphertext) != MLKEMCiphertextSize {
++				t.Fatalf("размеры: x=%d ct=%d", len(req.ClientX25519), len(req.MLKEMCiphertext))
++			}
++			sk, conf, err := srv.Respond(req, []byte("user-1"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			if ck.PSK != sk.PSK {
++				t.Fatal("PSK клиента и сервера различаются")
++			}
++			if ck.PSK == [PSKSize]byte{} {
++				t.Fatal("PSK нулевой")
++			}
++			if err := ck.VerifyConfirmation(conf); err != nil {
++				t.Fatalf("подтверждение: %v", err)
++			}
++		})
++	}
++}
++
++func TestFreshKeysEveryHandshake(t *testing.T) {
++	srv, _ := GenerateServerKey()
++	_, a, _ := Initiate(srv.Public(), nil, ChaCha20Poly1305)
++	_, b, _ := Initiate(srv.Public(), nil, ChaCha20Poly1305)
++	if a.PSK == b.PSK {
++		t.Fatal("два обмена дали одинаковый PSK")
++	}
++}
++
++func TestTamperingBreaksConfirmation(t *testing.T) {
++	srv, _ := GenerateServerKey()
++	info := []byte("user-1")
++
++	cases := map[string]func(r *Request) []byte{
++		"ml-kem ciphertext": func(r *Request) []byte { r.MLKEMCiphertext[10] ^= 1; return info },
++		"cipher":            func(r *Request) []byte { r.Cipher = AES256GCM; return info },
++		"info":              func(*Request) []byte { return []byte("user-2") },
++	}
++	for name, mutate := range cases {
++		t.Run(name, func(t *testing.T) {
++			req, ck, err := Initiate(srv.Public(), info, ChaCha20Poly1305)
++			if err != nil {
++				t.Fatal(err)
++			}
++			srvInfo := mutate(&req)
++			sk, conf, err := srv.Respond(req, srvInfo)
++			if err != nil {
++				t.Fatal(err) // implicit rejection: ошибки нет, ключи просто другие
++			}
++			if sk.PSK == ck.PSK {
++				t.Fatal("PSK совпал после подмены")
++			}
++			if err := ck.VerifyConfirmation(conf); !errors.Is(err, ErrConfirmation) {
++				t.Fatalf("ожидали ErrConfirmation, получили %v", err)
++			}
++		})
++	}
++}
++
++func TestOnlyX25519OrOnlyKEMIsNotEnough(t *testing.T) {
++	// Атакующий, знающий только один из двух секретов, не получает PSK.
++	srvPub := PublicKey{X25519: bytes.Repeat([]byte{1}, 32), MLKEM: []byte("m")}
++	req := Request{Cipher: ChaCha20Poly1305, ClientX25519: []byte("c"), MLKEMCiphertext: []byte("t")}
++	ssPQ, ssX := bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{9}, 32)
++	full, _ := derive(ssPQ, ssX, srvPub, req, nil)
++	wrongX, _ := derive(ssPQ, bytes.Repeat([]byte{0}, 32), srvPub, req, nil)
++	wrongPQ, _ := derive(bytes.Repeat([]byte{0}, 32), ssX, srvPub, req, nil)
++	if full.PSK == wrongX.PSK || full.PSK == wrongPQ.PSK || wrongX.PSK == wrongPQ.PSK {
++		t.Fatal("PSK не зависит от обоих секретов")
++	}
++}
++
++func TestWrongServerKeyFails(t *testing.T) {
++	real, _ := GenerateServerKey()
++	fake, _ := GenerateServerKey()
++	req, ck, _ := Initiate(real.Public(), nil, ChaCha20Poly1305)
++	// «Сервер» с чужим ключом не может получить те же секреты.
++	sk, conf, err := fake.Respond(req, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if sk.PSK == ck.PSK || ck.VerifyConfirmation(conf) == nil {
++		t.Fatal("чужой сервер выдал себя за настоящий")
++	}
++}
++
++func TestRespondRejectsBadInput(t *testing.T) {
++	srv, _ := GenerateServerKey()
++	good, _, _ := Initiate(srv.Public(), nil, ChaCha20Poly1305)
++
++	bad := map[string]Request{
++		"short ciphertext": {Cipher: good.Cipher, ClientX25519: good.ClientX25519, MLKEMCiphertext: good.MLKEMCiphertext[:100]},
++		"short x25519":     {Cipher: good.Cipher, ClientX25519: good.ClientX25519[:31], MLKEMCiphertext: good.MLKEMCiphertext},
++		"zero x25519":      {Cipher: good.Cipher, ClientX25519: make([]byte, 32), MLKEMCiphertext: good.MLKEMCiphertext}, // точка малого порядка
++		"unknown cipher":   {Cipher: "rot13", ClientX25519: good.ClientX25519, MLKEMCiphertext: good.MLKEMCiphertext},
++	}
++	for name, r := range bad {
++		if _, _, err := srv.Respond(r, nil); !errors.Is(err, ErrInvalid) {
++			t.Errorf("%s: ожидали ErrInvalid, получили %v", name, err)
++		}
++	}
++}
++
++func TestServerKeyRoundTripAndPublicKey(t *testing.T) {
++	k, _ := GenerateServerKey()
++	x, seed := k.Bytes()
++	if len(x) != 32 || len(seed) != MLKEMSeedSize {
++		t.Fatalf("размеры секретов: %d, %d", len(x), len(seed))
++	}
++	k2, err := ServerKeyFromBytes(x, seed)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p1, p2 := k.Public(), k2.Public()
++	if !bytes.Equal(p1.X25519, p2.X25519) || !bytes.Equal(p1.MLKEM, p2.MLKEM) || p1.Fingerprint() != p2.Fingerprint() {
++		t.Fatal("восстановленный ключ даёт другой публичный ключ")
++	}
++	if len(p1.MLKEM) != MLKEMPublicSize {
++		t.Fatalf("размер ML-KEM public: %d", len(p1.MLKEM))
++	}
++	if _, err := ParsePublicKey(p1.X25519, p1.MLKEM); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := ParsePublicKey(p1.X25519, p1.MLKEM[:10]); !errors.Is(err, ErrInvalid) {
++		t.Fatalf("короткий ML-KEM ключ принят: %v", err)
++	}
++	if _, err := ServerKeyFromBytes(x, seed[:10]); !errors.Is(err, ErrInvalid) {
++		t.Fatalf("короткий seed принят: %v", err)
++	}
++}
++
++// Вектор посчитан независимо на Python (hmac + hashlib, свой HKDF-SHA-384),
++// чтобы не сверять реализацию саму с собой.
++func TestDeriveKnownAnswer(t *testing.T) {
++	seq := func(start, n int) []byte {
++		b := make([]byte, n)
++		for i := range b {
++			b[i] = byte(start + i)
++		}
++		return b
++	}
++	srv := PublicKey{X25519: bytes.Repeat([]byte{0xAA}, 32), MLKEM: bytes.Repeat([]byte{0xBB}, 64)}
++	req := Request{
++		Cipher:          ChaCha20Poly1305,
++		ClientX25519:    bytes.Repeat([]byte{0xCC}, 32),
++		MLKEMCiphertext: bytes.Repeat([]byte{0xDD}, 48),
++	}
++	k, err := derive(seq(1, 32), seq(101, 32), srv, req, []byte("user-1"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	const (
++		wantPSK     = "9ddf9a82cf742db24e77b1d70e407dd5e195378f3619e7f7ef34e9f242bcd55b"
++		wantConfirm = "4708ea281209cf6f1c05ae9e011170d6a19ea04e224f6d2c0fe9f1a7f482ba7c"
++	)
++	if got := hex.EncodeToString(k.PSK[:]); got != wantPSK {
++		t.Errorf("PSK = %s, want %s", got, wantPSK)
++	}
++	if got := hex.EncodeToString(k.confirm[:]); got != wantConfirm {
++		t.Errorf("confirm = %s, want %s", got, wantConfirm)
++	}
++}
++
++func TestAEAD(t *testing.T) {
++	key := bytes.Repeat([]byte{3}, 32)
++	for _, c := range Ciphers() {
++		sealed, err := Seal(c, key, []byte("hello"), []byte("aad"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if pt, err := Open(c, key, sealed, []byte("aad")); err != nil || string(pt) != "hello" {
++			t.Fatalf("%s: round trip: %q %v", c, pt, err)
++		}
++		if _, err := Open(c, key, sealed, []byte("other")); err == nil {
++			t.Errorf("%s: чужой AAD принят", c)
++		}
++		sealed[len(sealed)-1] ^= 1
++		if _, err := Open(c, key, sealed, []byte("aad")); err == nil {
++			t.Errorf("%s: испорченный тег принят", c)
++		}
++		if _, err := Open(c, key, []byte{1, 2}, nil); err == nil {
++			t.Errorf("%s: короткое сообщение принято", c)
++		}
++	}
++	if _, err := ParseCipher("rc4"); !errors.Is(err, ErrInvalid) {
++		t.Fatalf("rc4: %v", err)
++	}
++	if c, err := ParseCipher(""); err != nil || c != ChaCha20Poly1305 {
++		t.Fatalf("default cipher: %v %v", c, err)
++	}
++}
+diff --git a/internal/storage/pg/pq.go b/internal/storage/pg/pq.go
+new file mode 100644
+index 0000000..9ffd20a
+--- /dev/null
++++ b/internal/storage/pg/pq.go
+@@ -0,0 +1,53 @@
++package pg
++
++import (
++	"context"
++	"encoding/base64"
++	"errors"
++	"fmt"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgxpool"
++
++	"github.com/Sanchir01/vpn/internal/pq"
++)
++
++type PQIdentityRepo struct{ db *pgxpool.Pool }
++
++func NewPQIdentityRepo(db *pgxpool.Pool) *PQIdentityRepo { return &PQIdentityRepo{db: db} }
++
++// GetOrCreate возвращает сохранённый постквантовый ключ сервера, а при первом запуске
++// создаёт и сохраняет новый. Безопасно при одновременном старте нескольких процессов:
++// побеждает первая вставка, остальные читают её результат.
++func (r *PQIdentityRepo) GetOrCreate(ctx context.Context) (*pq.ServerKey, error) {
++	gen, err := pq.GenerateServerKey()
++	if err != nil {
++		return nil, err
++	}
++	x, seed := gen.Bytes()
++	_, err = r.db.Exec(ctx, `
++		INSERT INTO server_pq_identity (id, x25519_priv, mlkem_seed) VALUES (1, $1, $2)
++		ON CONFLICT (id) DO NOTHING`,
++		base64.StdEncoding.EncodeToString(x), base64.StdEncoding.EncodeToString(seed))
++	if err != nil {
++		return nil, fmt.Errorf("pg: insert pq identity: %w", err)
++	}
++
++	var xs, ss string
++	err = r.db.QueryRow(ctx, `SELECT x25519_priv, mlkem_seed FROM server_pq_identity WHERE id = 1`).Scan(&xs, &ss)
++	if errors.Is(err, pgx.ErrNoRows) {
++		return nil, errors.New("pg: pq identity disappeared")
++	}
++	if err != nil {
++		return nil, fmt.Errorf("pg: select pq identity: %w", err)
++	}
++	xb, err := base64.StdEncoding.DecodeString(xs)
++	if err != nil {
++		return nil, fmt.Errorf("pg: pq identity x25519: %w", err)
++	}
++	sb, err := base64.StdEncoding.DecodeString(ss)
++	if err != nil {
++		return nil, fmt.Errorf("pg: pq identity ml-kem seed: %w", err)
++	}
++	return pq.ServerKeyFromBytes(xb, sb)
++}
+diff --git a/internal/storage/pg/pq_test.go b/internal/storage/pg/pq_test.go
+new file mode 100644
+index 0000000..04af390
+--- /dev/null
++++ b/internal/storage/pg/pq_test.go
+@@ -0,0 +1,80 @@
++package pg
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/google/uuid"
++
++	"github.com/Sanchir01/vpn/internal/awg"
++	"github.com/Sanchir01/vpn/internal/feature/user"
++	"github.com/Sanchir01/vpn/internal/pq"
++)
++
++func TestPQIdentityAndPeerPSK(t *testing.T) {
++	pool := testDB(t)
++	ctx := context.Background()
++	if _, err := provider(t, pool).Up(ctx); err != nil {
++		t.Fatal(err)
++	}
++
++	// Ключ сервера создаётся один раз и дальше не меняется.
++	repo := NewPQIdentityRepo(pool)
++	first, err := repo.GetOrCreate(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	second, err := repo.GetOrCreate(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if first.Public().Fingerprint() != second.Public().Fingerprint() {
++		t.Fatal("PQ-ключ сервера изменился при повторном запуске")
++	}
++
++	// Ключ, восстановленный из БД, делает рабочий обмен.
++	req, ck, err := pq.Initiate(first.Public(), []byte("x"), pq.AES256GCM)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sk, conf, err := second.Respond(req, []byte("x"))
++	if err != nil || sk.PSK != ck.PSK || ck.VerifyConfirmation(conf) != nil {
++		t.Fatalf("обмен с ключом из БД: %v", err)
++	}
++
++	// SetPQ заменяет PSK и помечает пир.
++	users := NewUserRepo(pool)
++	priv, _ := awg.GeneratePrivateKey()
++	old, _ := awg.GeneratePresharedKey()
++	u := user.User{
++		ID: uuid.New(), Name: "pq", Enabled: true,
++		AWG: &user.AWGPeer{ID: uuid.New(), PrivateKey: priv, PublicKey: priv.PublicKey(), PresharedKey: old, Address: netip.MustParsePrefix("10.8.0.2/32")},
++	}
++	if err := users.Create(ctx, u); err != nil {
++		t.Fatal(err)
++	}
++	if got, _ := users.Get(ctx, u.ID); got.AWG.PQ() {
++		t.Fatal("новый пир не должен быть PQ")
++	}
++	at := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
++	if err := users.SetPQ(ctx, u.ID, awg.Key(ck.PSK), "aes-256-gcm", at); err != nil {
++		t.Fatal(err)
++	}
++	got, err := users.Get(ctx, u.ID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got.AWG.PresharedKey != awg.Key(ck.PSK) || got.AWG.PQCipher != "aes-256-gcm" || !got.AWG.PQAt.Equal(at) {
++		t.Fatalf("SetPQ: %+v", got.AWG)
++	}
++	// У пользователя без AWG-пира SetPQ — ошибка.
++	vl := user.User{ID: uuid.New(), Name: "v", Enabled: true, VLESS: &user.VLESSClient{UUID: uuid.New()}}
++	if err := users.Create(ctx, vl); err != nil {
++		t.Fatal(err)
++	}
++	if err := users.SetPQ(ctx, vl.ID, awg.Key(ck.PSK), "aes-256-gcm", at); err == nil {
++		t.Fatal("SetPQ без пира должен вернуть ошибку")
++	}
++}
+diff --git a/internal/storage/pg/users.go b/internal/storage/pg/users.go
+index 469f5b3..a95f06a 100644
+--- a/internal/storage/pg/users.go
++++ b/internal/storage/pg/users.go
+@@ -22,7 +22,7 @@ func NewUserRepo(db *pgxpool.Pool) *UserRepo { return &UserRepo{db: db} }
+ 
+ const userSelect = `
+ 	SELECT u.id, u.name, u.enabled, u.created_at, u.last_seen_at,
+-	       p.id, p.public_key, p.private_key, p.preshared_key, p.address,
++	       p.id, p.public_key, p.private_key, p.preshared_key, p.address, p.pq_cipher, p.pq_at,
+ 	       v.uuid
+ 	FROM users u
+ 	LEFT JOIN peers p ON p.user_id = u.id
+@@ -141,6 +141,20 @@ func (r *UserRepo) SetEnabled(ctx context.Context, id uuid.UUID, enabled bool) e
+ 	return nil
+ }
+ 
++// SetPQ заменяет preshared_key пира на ключ из постквантового обмена.
++func (r *UserRepo) SetPQ(ctx context.Context, userID uuid.UUID, psk awg.Key, cipher string, at time.Time) error {
++	tag, err := r.db.Exec(ctx, `
++		UPDATE peers SET preshared_key = $2, pq_cipher = $3, pq_at = $4 WHERE user_id = $1`,
++		userID, psk.String(), cipher, at)
++	if err != nil {
++		return fmt.Errorf("pg: set pq: %w", err)
++	}
++	if tag.RowsAffected() == 0 {
++		return user.ErrNoProtocol
++	}
++	return nil
++}
++
+ // Delete удаляет пользователя; пир и VLESS-клиент удаляются каскадом.
+ func (r *UserRepo) Delete(ctx context.Context, id uuid.UUID) error {
+ 	tag, err := r.db.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+@@ -158,9 +172,11 @@ func scanUser(row pgx.CollectableRow) (user.User, error) {
+ 		u                   user.User
+ 		peerID, vlessID     uuid.NullUUID
+ 		pub, priv, psk, adr *string
++		pqCipher            *string
++		pqAt                *time.Time
+ 	)
+ 	if err := row.Scan(&u.ID, &u.Name, &u.Enabled, &u.CreatedAt, &u.LastSeen,
+-		&peerID, &pub, &priv, &psk, &adr, &vlessID); err != nil {
++		&peerID, &pub, &priv, &psk, &adr, &pqCipher, &pqAt, &vlessID); err != nil {
+ 		return u, err
+ 	}
+ 	if peerID.Valid {
+@@ -178,6 +194,9 @@ func scanUser(row pgx.CollectableRow) (user.User, error) {
+ 		if p.Address, err = netip.ParsePrefix(*adr); err != nil {
+ 			return u, err
+ 		}
++		if pqCipher != nil && pqAt != nil {
++			p.PQCipher, p.PQAt = *pqCipher, *pqAt
++		}
+ 		u.AWG = &p
+ 	}
+ 	if vlessID.Valid {
+diff --git a/migrations/pg/00006_pq.sql b/migrations/pg/00006_pq.sql
+new file mode 100644
+index 0000000..d401b73
+--- /dev/null
++++ b/migrations/pg/00006_pq.sql
+@@ -0,0 +1,25 @@
++-- +goose Up
++-- Постквантовый гибридный обмен ключами (X25519 + ML-KEM-768).
++--
++-- Долговременный ключ сервера, как и server_identity, создаётся при первом запуске
++-- и не должен меняться: клиенты сверяют его отпечаток. Хранятся только секретные части:
++-- приватный X25519 (32 байта) и seed ML-KEM-768 (64 байта), оба в base64.
++-- Публичные ключи вычисляются из них.
++CREATE TABLE server_pq_identity (
++    id          SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
++    x25519_priv TEXT        NOT NULL,
++    mlkem_seed  TEXT        NOT NULL,
++    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
++);
++
++-- Если preshared_key пира получен из PQ-обмена, pq_cipher содержит AEAD обмена
++-- (chacha20-poly1305 / aes-256-gcm), а pq_at — время обмена. NULL — PSK выдан сервером случайно.
++ALTER TABLE peers
++    ADD COLUMN pq_cipher TEXT,
++    ADD COLUMN pq_at     TIMESTAMPTZ;
++
++-- +goose Down
++ALTER TABLE peers
++    DROP COLUMN pq_at,
++    DROP COLUMN pq_cipher;
++DROP TABLE server_pq_identity;
+-- 
+2.39.5
+
