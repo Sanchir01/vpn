@@ -16,6 +16,7 @@ import (
 
 	"github.com/Sanchir01/vpn/internal/awg"
 	"github.com/Sanchir01/vpn/internal/ipam"
+	"github.com/Sanchir01/vpn/internal/pq"
 	"github.com/Sanchir01/vpn/internal/xray"
 )
 
@@ -34,6 +35,8 @@ type Repo interface {
 	Delete(ctx context.Context, id uuid.UUID) error
 	// TouchLastSeen сдвигает last_seen вперёд (назад — никогда).
 	TouchLastSeen(ctx context.Context, seen map[uuid.UUID]time.Time) error
+	// SetPQ заменяет PresharedKey AWG-пира ключом из постквантового обмена.
+	SetPQ(ctx context.Context, userID uuid.UUID, psk awg.Key, cipher string, at time.Time) error
 }
 
 // AWGProfile — общая для всех клиентов часть AWG-конфига.
@@ -54,6 +57,8 @@ type Deps struct {
 	Pool   *ipam.Pool
 	AWG    AWGProfile
 	VLESS  xray.LinkParams
+	// PQ — долговременный гибридный ключ сервера; nil — постквантовый обмен выключен.
+	PQ *pq.ServerKey
 	// DefaultProtocols — что создаётся, если в запросе протоколы не указаны.
 	DefaultProtocols []Protocol
 	Log              *slog.Logger
@@ -210,6 +215,7 @@ func (s *Service) AWGConfig(ctx context.Context, id uuid.UUID) (string, error) {
 		Obfuscation:  p.Obfuscation,
 		ServerPublic: p.ServerPublic,
 		PresharedKey: u.AWG.PresharedKey,
+		PSKFromPQ:    u.AWG.PQ(),
 		Endpoint:     p.Endpoint,
 		AllowedIPs:   p.AllowedIPs,
 		Keepalive:    p.Keepalive,

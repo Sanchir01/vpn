@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -14,10 +15,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Sanchir01/vpn/internal/feature/user"
+	"github.com/Sanchir01/vpn/internal/pq"
 )
 
 type fakeSvc struct {
 	users map[uuid.UUID]user.User
+	pq    *pq.ServerKey // nil — PQ выключен
+	psk   [pq.PSKSize]byte
 }
 
 func (f *fakeSvc) Create(_ context.Context, in user.CreateInput) (user.User, error) {
@@ -81,6 +85,32 @@ func (f *fakeSvc) Stats(context.Context, uuid.UUID) (user.Stats, error) {
 }
 
 const token = "secret"
+
+func (f *fakeSvc) PQServerKey() (pq.PublicKey, error) {
+	if f.pq == nil {
+		return pq.PublicKey{}, user.ErrPQDisabled
+	}
+	return f.pq.Public(), nil
+}
+
+func (f *fakeSvc) PQEnroll(_ context.Context, id uuid.UUID, in user.PQEnrollInput) (user.PQEnrollResult, error) {
+	if f.pq == nil {
+		return user.PQEnrollResult{}, user.ErrPQDisabled
+	}
+	if _, ok := f.users[id]; !ok {
+		return user.PQEnrollResult{}, user.ErrNotFound
+	}
+	cipher, err := pq.ParseCipher(in.Cipher)
+	if err != nil {
+		return user.PQEnrollResult{}, fmt.Errorf("%w: %v", user.ErrInvalidInput, err)
+	}
+	keys, conf, err := f.pq.Respond(pq.Request{Cipher: cipher, ClientX25519: in.ClientX25519, MLKEMCiphertext: in.MLKEMCiphertext}, []byte(id.String()))
+	if err != nil {
+		return user.PQEnrollResult{}, fmt.Errorf("%w: %v", user.ErrInvalidInput, err)
+	}
+	f.psk = keys.PSK
+	return user.PQEnrollResult{Cipher: cipher, Confirmation: conf}, nil
+}
 
 func do(t *testing.T, h http.Handler, method, path, body string, auth bool) *httptest.ResponseRecorder {
 	t.Helper()
@@ -184,5 +214,92 @@ func TestConfName(t *testing.T) {
 		if got := confName(in); got != want {
 			t.Errorf("confName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestPQAPI(t *testing.T) {
+	key, err := pq.GenerateServerKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &fakeSvc{users: map[uuid.UUID]user.User{}, pq: key}
+	h := New(svc, token, "", slog.New(slog.DiscardHandler))
+
+	if rec := do(t, h, "GET", "/api/v1/pq/server-key", "", false); rec.Code != 401 {
+		t.Fatalf("server-key без токена = %d, want 401", rec.Code)
+	}
+	rec := do(t, h, "GET", "/api/v1/pq/server-key", "", true)
+	if rec.Code != 200 {
+		t.Fatalf("server-key = %d %s", rec.Code, rec.Body)
+	}
+	var sk struct {
+		X25519, Mlkem768, Fingerprint string
+		Ciphers                       []string
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &sk); err != nil {
+		t.Fatal(err)
+	}
+	x, _ := base64.StdEncoding.DecodeString(sk.X25519)
+	m, _ := base64.StdEncoding.DecodeString(sk.Mlkem768)
+	pub, err := pq.ParsePublicKey(x, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pub.Fingerprint() != sk.Fingerprint || len(sk.Ciphers) != 2 {
+		t.Fatalf("server-key: %+v", sk)
+	}
+
+	u, _ := svc.Create(context.Background(), user.CreateInput{Name: "laptop"})
+	path := "/api/v1/users/" + u.ID.String() + "/pq"
+
+	for _, cipher := range []string{"", "chacha20-poly1305", "aes-256-gcm"} {
+		c, _ := pq.ParseCipher(cipher)
+		req, keys, err := pq.Initiate(pub, []byte(u.ID.String()), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(map[string]string{
+			"cipher":           cipher,
+			"client_x25519":    base64.StdEncoding.EncodeToString(req.ClientX25519),
+			"mlkem_ciphertext": base64.StdEncoding.EncodeToString(req.MLKEMCiphertext),
+		})
+		rec := do(t, h, "POST", path, string(body), true)
+		if rec.Code != 200 {
+			t.Fatalf("pq (%q) = %d %s", cipher, rec.Code, rec.Body)
+		}
+		var res struct{ Cipher, Confirmation string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.Cipher != string(c) || strings.Contains(rec.Body.String(), base64.StdEncoding.EncodeToString(keys.PSK[:])) {
+			t.Fatalf("ответ: %s", rec.Body)
+		}
+		conf, _ := base64.StdEncoding.DecodeString(res.Confirmation)
+		if err := keys.VerifyConfirmation(conf); err != nil {
+			t.Fatalf("подтверждение (%q): %v", cipher, err)
+		}
+		if svc.psk != keys.PSK {
+			t.Fatal("PSK на сервере не совпал с клиентским")
+		}
+	}
+
+	for name, c := range map[string]struct {
+		path, body string
+		want       int
+	}{
+		"not base64":     {path, `{"client_x25519":"!!","mlkem_ciphertext":""}`, 400},
+		"bad lengths":    {path, `{"client_x25519":"AAAA","mlkem_ciphertext":"AAAA"}`, 400},
+		"unknown cipher": {path, `{"cipher":"rc4","client_x25519":"AAAA","mlkem_ciphertext":"AAAA"}`, 400},
+		"unknown field":  {path, `{"foo":1}`, 400},
+		"unknown user":   {"/api/v1/users/" + uuid.NewString() + "/pq", `{"client_x25519":"AAAA","mlkem_ciphertext":"AAAA"}`, 404},
+	} {
+		if rec := do(t, h, "POST", c.path, c.body, true); rec.Code != c.want {
+			t.Errorf("%s: = %d, want %d: %s", name, rec.Code, c.want, rec.Body)
+		}
+	}
+
+	off := New(&fakeSvc{users: map[uuid.UUID]user.User{}}, token, "", slog.New(slog.DiscardHandler))
+	if rec := do(t, off, "GET", "/api/v1/pq/server-key", "", true); rec.Code != 404 {
+		t.Fatalf("PQ выключен: server-key = %d, want 404", rec.Code)
 	}
 }

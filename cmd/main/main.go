@@ -18,6 +18,7 @@ import (
 	"github.com/Sanchir01/vpn/internal/httpserver"
 	"github.com/Sanchir01/vpn/internal/ipam"
 	"github.com/Sanchir01/vpn/internal/netsetup"
+	"github.com/Sanchir01/vpn/internal/pq"
 	"github.com/Sanchir01/vpn/internal/storage/pg"
 	"github.com/Sanchir01/vpn/internal/xray"
 )
@@ -65,6 +66,15 @@ func run() error {
 		"awg_public_key", awgID.PrivateKey.PublicKey().String(),
 		"reality_public_key", xrayID.PublicKey())
 
+	// Постквантовый ключ сервера (X25519 + ML-KEM-768): тоже создаётся один раз.
+	var pqKey *pq.ServerKey
+	if cfg.PQ.Enabled {
+		if pqKey, err = pg.NewPQIdentityRepo(pool).GetOrCreate(ctx); err != nil {
+			return fmt.Errorf("pq identity: %w", err)
+		}
+		log.Info("постквантовый ключ сервера (X25519 + ML-KEM-768)", "fingerprint", pqKey.Public().Fingerprint())
+	}
+
 	pool4, err := ipam.New(cfg.AWG.Subnet)
 	if err != nil {
 		return fmt.Errorf("ipam: %w", err)
@@ -99,7 +109,7 @@ func run() error {
 		bg.Wait()
 	}()
 
-	svc, err := newUserService(cfg, pg.NewUserRepo(pool), tunnel, proxy, pool4, awgID, xrayID, log)
+	svc, err := newUserService(cfg, pg.NewUserRepo(pool), tunnel, proxy, pool4, awgID, xrayID, pqKey, log)
 	if err != nil {
 		return err
 	}
@@ -225,7 +235,7 @@ func startXray(ctx context.Context, bg *sync.WaitGroup, cfg *config.Config, id x
 
 func newUserService(
 	cfg *config.Config, repo user.Repo, tunnel awg.Tunnel, proxy xray.Proxy,
-	pool4 *ipam.Pool, awgID awg.Identity, xrayID xray.Identity, log *slog.Logger,
+	pool4 *ipam.Pool, awgID awg.Identity, xrayID xray.Identity, pqKey *pq.ServerKey, log *slog.Logger,
 ) (*user.Service, error) {
 	host, port, err := cfg.XrayEndpoint()
 	if err != nil {
@@ -263,6 +273,7 @@ func newUserService(
 			Fingerprint: cfg.Xray.Fingerprint,
 			Label:       cfg.ServerLabel,
 		},
+		PQ:               pqKey,
 		DefaultProtocols: defaults,
 		Log:              log,
 	}), nil

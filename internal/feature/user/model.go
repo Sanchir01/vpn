@@ -47,7 +47,14 @@ type AWGPeer struct {
 	PrivateKey   awg.Key
 	PresharedKey awg.Key
 	Address      netip.Prefix
+	// PQCipher — AEAD постквантового обмена, из которого получен PresharedKey; пусто — PSK
+	// сгенерирован сервером случайно и отдаётся в .conf. PQAt — время обмена.
+	PQCipher string
+	PQAt     time.Time
 }
+
+// PQ сообщает, что PresharedKey пира получен из гибридного обмена X25519 + ML-KEM-768.
+func (p AWGPeer) PQ() bool { return p.PQCipher != "" }
 
 func (p AWGPeer) spec() awg.PeerSpec {
 	return awg.PeerSpec{PublicKey: p.PublicKey, PresharedKey: p.PresharedKey, AllowedIP: p.Address}

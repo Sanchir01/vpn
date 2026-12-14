@@ -95,6 +95,20 @@ func (r *memRepo) Delete(_ context.Context, id uuid.UUID) error {
 	return nil
 }
 
+func (r *memRepo) SetPQ(_ context.Context, id uuid.UUID, psk awg.Key, cipher string, at time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u, ok := r.users[id]
+	if !ok || u.AWG == nil {
+		return ErrNoProtocol
+	}
+	p := *u.AWG
+	p.PresharedKey, p.PQCipher, p.PQAt = psk, cipher, at
+	u.AWG = &p
+	r.users[id] = u
+	return nil
+}
+
 func (r *memRepo) TouchLastSeen(_ context.Context, seen map[uuid.UUID]time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

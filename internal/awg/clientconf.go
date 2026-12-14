@@ -16,8 +16,11 @@ type ClientConfig struct {
 	Obfuscation  Obfuscation
 	ServerPublic Key
 	PresharedKey Key
-	Endpoint     string
-	AllowedIPs   []string
+	// PSKFromPQ — PSK не выдаётся сервером: клиент выводит его сам из постквантового обмена,
+	// поэтому в .conf вместо ключа остаётся комментарий-подсказка.
+	PSKFromPQ  bool
+	Endpoint   string
+	AllowedIPs []string
 	// Keepalive — интервал PersistentKeepalive в секундах, число или диапазон "25-35".
 	Keepalive string
 }
@@ -50,7 +53,11 @@ func (c ClientConfig) Render() string {
 
 	b.WriteString("\n[Peer]\n")
 	fmt.Fprintf(&b, "PublicKey = %s\n", c.ServerPublic)
-	fmt.Fprintf(&b, "PresharedKey = %s\n", c.PresharedKey)
+	if c.PSKFromPQ {
+		b.WriteString("# PresharedKey = <из постквантового обмена: cmd/pqclient впишет его сам>\n")
+	} else {
+		fmt.Fprintf(&b, "PresharedKey = %s\n", c.PresharedKey)
+	}
 	fmt.Fprintf(&b, "Endpoint = %s\n", c.Endpoint)
 	fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(c.AllowedIPs, ", "))
 	if c.Keepalive != "" {

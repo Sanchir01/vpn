@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Sanchir01/vpn/internal/feature/user"
 	"github.com/Sanchir01/vpn/internal/ipam"
+	"github.com/Sanchir01/vpn/internal/pq"
 )
 
 // UserService — то, что API использует из user.Service.
@@ -30,6 +32,8 @@ type UserService interface {
 	AWGConfig(ctx context.Context, id uuid.UUID) (string, error)
 	VLESSLinks(ctx context.Context, id uuid.UUID) ([]string, error)
 	Stats(ctx context.Context, id uuid.UUID) (user.Stats, error)
+	PQServerKey() (pq.PublicKey, error)
+	PQEnroll(ctx context.Context, id uuid.UUID, in user.PQEnrollInput) (user.PQEnrollResult, error)
 }
 
 type handler struct {
@@ -69,6 +73,8 @@ func New(svc UserService, token, label string, log *slog.Logger) http.Handler {
 	api.HandleFunc("GET /api/v1/users/{id}/awg", h.awgConfig)
 	api.HandleFunc("GET /api/v1/users/{id}/vless", h.vlessLink)
 	api.HandleFunc("GET /api/v1/users/{id}/stats", h.stats)
+	api.HandleFunc("GET /api/v1/pq/server-key", h.pqServerKey)
+	api.HandleFunc("POST /api/v1/users/{id}/pq", h.pqEnroll)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -105,6 +111,10 @@ type userDTO struct {
 type awgDTO struct {
 	Address   string `json:"address"`
 	PublicKey string `json:"public_key"`
+	// PQ — PresharedKey получен из гибридного обмена X25519 + ML-KEM-768 (в .conf его нет).
+	PQ       bool       `json:"pq"`
+	PQCipher string     `json:"pq_cipher,omitempty"`
+	PQAt     *time.Time `json:"pq_at,omitempty"`
 }
 
 type vlessDTO struct {
@@ -115,6 +125,10 @@ func toDTO(u user.User) userDTO {
 	d := userDTO{ID: u.ID, Name: u.Name, Enabled: u.Enabled, CreatedAt: u.CreatedAt, LastSeen: u.LastSeen}
 	if u.AWG != nil {
 		d.AWG = &awgDTO{Address: u.AWG.Address.String(), PublicKey: u.AWG.PublicKey.String()}
+		if u.AWG.PQ() {
+			at := u.AWG.PQAt
+			d.AWG.PQ, d.AWG.PQCipher, d.AWG.PQAt = true, u.AWG.PQCipher, &at
+		}
 	}
 	if u.VLESS != nil {
 		d.VLESS = &vlessDTO{UUID: u.VLESS.UUID}
@@ -291,6 +305,65 @@ func (h *handler) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, d)
 }
 
+// pqServerKey отдаёт долговременный публичный ключ сервера для гибридного обмена.
+// Клиент обязан сверить fingerprint с тем, что сервер пишет в лог при старте.
+func (h *handler) pqServerKey(w http.ResponseWriter, _ *http.Request) {
+	pub, err := h.svc.PQServerKey()
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	ciphers := make([]string, 0, 2)
+	for _, c := range pq.Ciphers() {
+		ciphers = append(ciphers, string(c))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":     pq.Version,
+		"kem":         "X25519+ML-KEM-768",
+		"kdf":         "HKDF-SHA-384",
+		"ciphers":     ciphers,
+		"x25519":      base64.StdEncoding.EncodeToString(pub.X25519),
+		"mlkem768":    base64.StdEncoding.EncodeToString(pub.MLKEM),
+		"fingerprint": pub.Fingerprint(),
+	})
+}
+
+// pqEnroll принимает сообщение клиента (эфемерный X25519 + шифртекст ML-KEM-768),
+// выводит из него PresharedKey пира и возвращает подтверждение. Сам ключ не передаётся.
+func (h *handler) pqEnroll(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Cipher          string `json:"cipher"`
+		ClientX25519    string `json:"client_x25519"`
+		MLKEMCiphertext string `json:"mlkem_ciphertext"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	x, err := base64.StdEncoding.DecodeString(req.ClientX25519)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, `field "client_x25519" must be base64`)
+		return
+	}
+	ct, err := base64.StdEncoding.DecodeString(req.MLKEMCiphertext)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, `field "mlkem_ciphertext" must be base64`)
+		return
+	}
+	res, err := h.svc.PQEnroll(r.Context(), id, user.PQEnrollInput{Cipher: req.Cipher, ClientX25519: x, MLKEMCiphertext: ct})
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"cipher":       string(res.Cipher),
+		"confirmation": base64.StdEncoding.EncodeToString(res.Confirmation),
+	})
+}
+
 func (h *handler) writeQR(w http.ResponseWriter, text string) {
 	png, err := qrcode.Encode(text, qrcode.Medium, 512)
 	if err != nil {
@@ -309,7 +382,7 @@ func (h *handler) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, user.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, user.ErrNoProtocol):
+	case errors.Is(err, user.ErrNoProtocol), errors.Is(err, user.ErrPQDisabled):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ipam.ErrExhausted), errors.Is(err, user.ErrAddressTaken):
 		writeError(w, http.StatusConflict, err.Error())

@@ -19,6 +19,13 @@ type Config struct {
 	Postgres    Postgres `yaml:"postgres"`
 	AWG         AWG      `yaml:"awg"`
 	Xray        Xray     `yaml:"xray"`
+	PQ          PQ       `yaml:"pq"`
+}
+
+// PQ — постквантовый гибридный обмен ключей (X25519 + ML-KEM-768) для PresharedKey AWG.
+type PQ struct {
+	// Enabled=false — эндпоинты /api/v1/pq/... и /users/{id}/pq отвечают 404.
+	Enabled bool `yaml:"enabled" env:"PQ_ENABLED" env-default:"true"`
 }
 
 // Xray — VLESS + REALITY + XTLS-Vision.

@@ -22,7 +22,7 @@ func NewUserRepo(db *pgxpool.Pool) *UserRepo { return &UserRepo{db: db} }
 
 const userSelect = `
 	SELECT u.id, u.name, u.enabled, u.created_at, u.last_seen_at,
-	       p.id, p.public_key, p.private_key, p.preshared_key, p.address,
+	       p.id, p.public_key, p.private_key, p.preshared_key, p.address, p.pq_cipher, p.pq_at,
 	       v.uuid
 	FROM users u
 	LEFT JOIN peers p ON p.user_id = u.id
@@ -141,6 +141,20 @@ func (r *UserRepo) SetEnabled(ctx context.Context, id uuid.UUID, enabled bool) e
 	return nil
 }
 
+// SetPQ заменяет preshared_key пира на ключ из постквантового обмена.
+func (r *UserRepo) SetPQ(ctx context.Context, userID uuid.UUID, psk awg.Key, cipher string, at time.Time) error {
+	tag, err := r.db.Exec(ctx, `
+		UPDATE peers SET preshared_key = $2, pq_cipher = $3, pq_at = $4 WHERE user_id = $1`,
+		userID, psk.String(), cipher, at)
+	if err != nil {
+		return fmt.Errorf("pg: set pq: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return user.ErrNoProtocol
+	}
+	return nil
+}
+
 // Delete удаляет пользователя; пир и VLESS-клиент удаляются каскадом.
 func (r *UserRepo) Delete(ctx context.Context, id uuid.UUID) error {
 	tag, err := r.db.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
@@ -158,9 +172,11 @@ func scanUser(row pgx.CollectableRow) (user.User, error) {
 		u                   user.User
 		peerID, vlessID     uuid.NullUUID
 		pub, priv, psk, adr *string
+		pqCipher            *string
+		pqAt                *time.Time
 	)
 	if err := row.Scan(&u.ID, &u.Name, &u.Enabled, &u.CreatedAt, &u.LastSeen,
-		&peerID, &pub, &priv, &psk, &adr, &vlessID); err != nil {
+		&peerID, &pub, &priv, &psk, &adr, &pqCipher, &pqAt, &vlessID); err != nil {
 		return u, err
 	}
 	if peerID.Valid {
@@ -177,6 +193,9 @@ func scanUser(row pgx.CollectableRow) (user.User, error) {
 		}
 		if p.Address, err = netip.ParsePrefix(*adr); err != nil {
 			return u, err
+		}
+		if pqCipher != nil && pqAt != nil {
+			p.PQCipher, p.PQAt = *pqCipher, *pqAt
 		}
 		u.AWG = &p
 	}
