@@ -55,13 +55,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("awg identity: %w", err)
 	}
-	// Отправительские параметры (I1, Jc/Jmin/Jmax и тайминги/паддинг) в БД не хранятся
-	// и совпадать на сервере и клиенте не обязаны: рандомизируем их при каждом старте,
-	// чтобы не светить дефолтами AmneziaVPN на всех серверах.
+	// I1 нужен только отправителю и в БД не хранится.
 	awgID.Obfuscation.I1 = cfg.AWG.I1
-	if err := awgID.Obfuscation.RandomizeSender(); err != nil {
-		return fmt.Errorf("awg sender obfuscation: %w", err)
-	}
 	xrayID, err := pg.NewXrayIdentityRepo(pool).GetOrCreate(ctx, xray.GenerateIdentity)
 	if err != nil {
 		return fmt.Errorf("xray identity: %w", err)
@@ -202,7 +197,6 @@ func startXray(ctx context.Context, bg *sync.WaitGroup, cfg *config.Config, id x
 	err := xray.WriteConfig(cfg.Xray.ConfigPath, xray.ServerConfig{
 		Listen:      cfg.Xray.Listen,
 		Port:        cfg.Xray.Port,
-		XHTTPPort:   cfg.Xray.XHTTPPort,
 		APIAddr:     cfg.Xray.APIAddr,
 		Target:      cfg.Xray.RealityTarget,
 		ServerNames: cfg.XrayServerNames(),
@@ -263,7 +257,6 @@ func newUserService(
 		VLESS: xray.LinkParams{
 			Host:        host,
 			Port:        port,
-			XHTTPPort:   cfg.Xray.XHTTPPort,
 			PublicKey:   xrayID.PublicKey(),
 			ShortID:     xrayID.ShortID,
 			SNIs:        cfg.XrayServerNames(),

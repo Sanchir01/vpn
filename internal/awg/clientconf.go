@@ -43,13 +43,10 @@ func (c ClientConfig) Render() string {
 		fmt.Fprintf(&b, "I1 = %s\n", o.I1)
 	}
 	fmt.Fprintf(&b, "HeaderProtectionKey = %s\nRandomTrailers = on\nDisableCookies = on\n", o.HeaderProtectionKey)
-	// Отправительские диапазоны: рандомизируются при запуске сервера, в БД не хранятся.
-	// Уже выданные конфиги сохраняют свои значения и продолжают работать.
-	for _, p := range o.senderParams() {
-		if p[1] != "" {
-			fmt.Fprintf(&b, "%s = %s\n", awgQuickKey(p[0]), p[1])
-		}
-	}
+	fmt.Fprintf(&b, "ContentPaddingAddition = %s\nRekeyAfterTime = %s\nRekeyTimeout = %s\n",
+		contentPaddingAddition, rekeyAfterTime, rekeyTimeout)
+	fmt.Fprintf(&b, "RejectAfterTime = %s\nKeepaliveTimeout = %s\nMaxHandshakeAttempts = %s\n",
+		rejectAfterTime, keepaliveTimeout, maxHandshakeAttempts)
 
 	b.WriteString("\n[Peer]\n")
 	fmt.Fprintf(&b, "PublicKey = %s\n", c.ServerPublic)
@@ -60,16 +57,4 @@ func (c ClientConfig) Render() string {
 		fmt.Fprintf(&b, "PersistentKeepalive = %s\n", c.Keepalive)
 	}
 	return b.String()
-}
-
-// awgQuickKey переводит UAPI-ключ (content_padding_addition) в формат awg-quick
-// (ContentPaddingAddition).
-func awgQuickKey(uapiKey string) string {
-	parts := strings.Split(uapiKey, "_")
-	for i, p := range parts {
-		if p != "" {
-			parts[i] = strings.ToUpper(p[:1]) + p[1:]
-		}
-	}
-	return strings.Join(parts, "")
 }
