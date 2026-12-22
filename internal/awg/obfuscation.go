@@ -6,24 +6,22 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 )
 
-// Параметры AWG 3, которые нужны только отправителю: совпадать на сервере и клиенте не обязаны,
-// поэтому в личности сервера не хранятся и меняются без перевыдачи конфигов.
-// Значения — как по умолчанию в AmneziaVPN: тайминги WireGuard размыты в диапазоны,
-// чтобы по ним нельзя было узнать протокол.
-const (
-	contentPaddingAddition = "10-100" // случайный паддинг внутри зашифрованных пакетов данных
-	rekeyAfterTime         = "100-120"
-	rekeyTimeout           = "3-7"
-	rejectAfterTime        = "150-180"
-	keepaliveTimeout       = "5-15"
-	maxHandshakeAttempts   = "15-20"
-)
-
-// headerProtectionNonceSize: при header protection первые 12 байт пакета (паддинг S) служат
-// nonce, поэтому S1..S4 не меньше 12 (HeaderCipherNonceSize в amneziawg-go).
+// Параметры маскировки AmneziaWG 3.
+//
+// Разделяются на две группы:
+//   - общие (S1..S4, H1..H4, HeaderProtectionKey): хранятся в server_identity и
+//     ДОЛЖНЫ совпадать на сервере и клиенте, поэтому после первой выдачи не меняются;
+//   - отправительские (Jc/Jmin/Jmax и тайминги/паддинг): совпадать НЕ обязаны,
+//     в БД не хранятся и рандомизируются при каждом запуске сервера.
+//
+// Раньше отправительские значения были константами из AmneziaVPN по умолчанию
+// (10-100, 100-120, 3-7, 150-180, 5-15, 15-20, Jmin=8, Jmax=80): одинаковые
+// на всех серверах значения служат отпечатком для DPI и не дают менять хост
+// без перевыдачи конфигов.
 const headerProtectionNonceSize = 12
 
 // HeaderRange — magic-заголовок: в каждый пакет пишется случайное значение из [Min, Max].
@@ -38,7 +36,7 @@ func (h HeaderRange) String() string { return fmt.Sprintf("%d-%d", h.Min, h.Max)
 // Obfuscation — параметры маскировки AmneziaWG 3.
 //
 //   - Jc/Jmin/Jmax — сколько "мусорных" UDP-пакетов и какого размера слать перед handshake.
-//     Нужны только отправителю.
+//     Только отправитель; поле I1 (пакет-"подпись") тоже только отправитель и задаётся из AWG_I1.
 //   - S1..S4 — случайный префикс handshake init/response, cookie reply и пакетов данных.
 //     ДОЛЖНЫ совпадать на сервере и клиенте. Мы держим их равными: со случайными хвостами
 //     (RandomTrailers) размер пакета больше не говорит о его типе, и amneziawg-go узнаёт тип
@@ -47,35 +45,38 @@ func (h HeaderRange) String() string { return fmt.Sprintf("%d-%d", h.Min, h.Max)
 //     ДОЛЖНЫ совпадать на сервере и клиенте.
 //   - HeaderProtectionKey — ключ шифрования заголовков (тип, индекс, счётчик), чтобы в них не
 //     было предсказуемых байтов. ДОЛЖЕН совпадать на сервере и клиенте.
-//   - I1 — пакет-"подпись" в формате тегов amneziawg-go, который отправитель шлёт перед мусором
-//     и handshake. Нужен только отправителю, в личности сервера не хранится: его задаёт AWG_I1.
+//   - Отправительские диапазоны таймингов и паддинга: не хранятся в БД, генерируются заново.
 //
 // RandomTrailers и DisableCookies всегда включены. Клиенты AmneziaWG 1.x и 2.x такие конфиги не понимают.
 type Obfuscation struct {
-	Jc                  int         `json:"jc"`
-	Jmin                int         `json:"jmin"`
-	Jmax                int         `json:"jmax"`
-	S1                  int         `json:"s1"`
-	S2                  int         `json:"s2"`
-	S3                  int         `json:"s3"`
-	S4                  int         `json:"s4"`
-	H1                  HeaderRange `json:"h1"`
-	H2                  HeaderRange `json:"h2"`
-	H3                  HeaderRange `json:"h3"`
-	H4                  HeaderRange `json:"h4"`
-	HeaderProtectionKey Key         `json:"-"`
-	I1                  string      `json:"i1,omitempty"`
+	Jc                     int         `json:"jc"`
+	Jmin                   int         `json:"jmin"`
+	Jmax                   int         `json:"jmax"`
+	S1                     int         `json:"s1"`
+	S2                     int         `json:"s2"`
+	S3                     int         `json:"s3"`
+	S4                     int         `json:"s4"`
+	H1                     HeaderRange `json:"h1"`
+	H2                     HeaderRange `json:"h2"`
+	H3                     HeaderRange `json:"h3"`
+	H4                     HeaderRange `json:"h4"`
+	HeaderProtectionKey    Key         `json:"-"`
+	I1                     string      `json:"i1,omitempty"`
+	ContentPaddingAddition string      `json:"content_padding_addition,omitempty"`
+	RekeyAfterTime         string      `json:"rekey_after_time,omitempty"`
+	RekeyTimeout           string      `json:"rekey_timeout,omitempty"`
+	RejectAfterTime        string      `json:"reject_after_time,omitempty"`
+	KeepaliveTimeout       string      `json:"keepalive_timeout,omitempty"`
+	MaxHandshakeAttempts   string      `json:"max_handshake_attempts,omitempty"`
 }
 
 // GenerateObfuscation подбирает случайные, но валидные параметры (без I1).
 func GenerateObfuscation() (Obfuscation, error) {
 	var o Obfuscation
 	var err error
-	if o.Jc, err = randInt(4, 12); err != nil {
+	if err = o.RandomizeSender(); err != nil {
 		return o, err
 	}
-	o.Jmin = 8
-	o.Jmax = 80
 	// Не больше 20: S4 добавляется к каждому пакету данных, и при MTU 1420 пакет по IPv4 должен влезть в 1500.
 	s, err := randInt(headerProtectionNonceSize, 20)
 	if err != nil {
@@ -103,6 +104,46 @@ func GenerateObfuscation() (Obfuscation, error) {
 		return o, err
 	}
 	return o, o.Validate()
+}
+
+// RandomizeSender обновляет только отправительские параметры: они не влияют на
+// совместимость с уже выданными конфигами и не требуют изменения server_identity.
+func (o *Obfuscation) RandomizeSender() error {
+	var err error
+	if o.Jc, err = randInt(3, 15); err != nil {
+		return err
+	}
+	if o.Jmin, err = randInt(4, 40); err != nil {
+		return err
+	}
+	jmax, err := randInt(o.Jmin+20, o.Jmin+120)
+	if err != nil {
+		return err
+	}
+	if jmax >= 1280 {
+		jmax = 1279
+	}
+	o.Jmax = jmax
+
+	if o.ContentPaddingAddition, err = randomRangePair(3, 25, 40, 140); err != nil {
+		return err
+	}
+	if o.RekeyAfterTime, err = randomRangePair(60, 110, 115, 180); err != nil {
+		return err
+	}
+	if o.RekeyTimeout, err = randomRangePair(2, 5, 6, 12); err != nil {
+		return err
+	}
+	if o.RejectAfterTime, err = randomRangePair(120, 170, 175, 240); err != nil {
+		return err
+	}
+	if o.KeepaliveTimeout, err = randomRangePair(3, 8, 10, 22); err != nil {
+		return err
+	}
+	if o.MaxHandshakeAttempts, err = randomRangePair(8, 16, 18, 30); err != nil {
+		return err
+	}
+	return o.Validate()
 }
 
 // Validate проверяет ограничения amneziawg-go и наши: равные S1..S4 и наличие ключа header protection.
@@ -137,6 +178,14 @@ func (o Obfuscation) Validate() error {
 			}
 		}
 	}
+	for _, r := range []string{
+		o.ContentPaddingAddition, o.RekeyAfterTime, o.RekeyTimeout,
+		o.RejectAfterTime, o.KeepaliveTimeout, o.MaxHandshakeAttempts,
+	} {
+		if r != "" && !validRange(r) {
+			errs = append(errs, "invalid sender range: "+r)
+		}
+	}
 	if len(errs) > 0 {
 		return errors.New("invalid obfuscation: " + strings.Join(errs, "; "))
 	}
@@ -152,11 +201,22 @@ func (o Obfuscation) uapi() string {
 		fmt.Fprintf(&b, "i1=%s\n", o.I1)
 	}
 	fmt.Fprintf(&b, "header_protection_key=%s\nrandom_trailers=true\ndisable_cookies=true\n", o.HeaderProtectionKey.Hex())
-	fmt.Fprintf(&b, "content_padding_addition=%s\nrekey_after_time=%s\nrekey_timeout=%s\n",
-		contentPaddingAddition, rekeyAfterTime, rekeyTimeout)
-	fmt.Fprintf(&b, "reject_after_time=%s\nkeepalive_timeout=%s\nmax_handshake_attempts=%s\n",
-		rejectAfterTime, keepaliveTimeout, maxHandshakeAttempts)
+	for k, v := range o.senderParams() {
+		fmt.Fprintf(&b, "%s=%s\n", k, v)
+	}
 	return b.String()
+}
+
+// senderParams — отправительские диапазоны в порядке вывода UAPI и .conf.
+func (o Obfuscation) senderParams() [][2]string {
+	return [][2]string{
+		{"content_padding_addition", o.ContentPaddingAddition},
+		{"rekey_after_time", o.RekeyAfterTime},
+		{"rekey_timeout", o.RekeyTimeout},
+		{"reject_after_time", o.RejectAfterTime},
+		{"keepalive_timeout", o.KeepaliveTimeout},
+		{"max_handshake_attempts", o.MaxHandshakeAttempts},
+	}
 }
 
 func randInt(minV, maxV int64) (int, error) {
@@ -165,4 +225,34 @@ func randInt(minV, maxV int64) (int, error) {
 		return 0, fmt.Errorf("random: %w", err)
 	}
 	return int(n.Int64() + minV), nil
+}
+
+// randomRangePair выбирает случайный интервал lo-hi в заданных границах.
+func randomRangePair(minLo, maxLo, minHi, maxHi int64) (string, error) {
+	lo, err := randInt(minLo, maxLo)
+	if err != nil {
+		return "", err
+	}
+	if minHi < int64(lo) {
+		minHi = int64(lo)
+	}
+	if maxHi < minHi {
+		maxHi = minHi
+	}
+	hi, err := randInt(minHi, maxHi)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d-%d", lo, hi), nil
+}
+
+// validRange проверяет формат "lo-hi" с lo <= hi.
+func validRange(s string) bool {
+	lo, hi, ok := strings.Cut(s, "-")
+	if !ok {
+		return false
+	}
+	a, errA := strconv.Atoi(lo)
+	b, errB := strconv.Atoi(hi)
+	return errA == nil && errB == nil && a >= 0 && b >= a
 }

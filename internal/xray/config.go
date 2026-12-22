@@ -1,6 +1,8 @@
 package xray
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,9 +16,20 @@ import (
 const (
 	// InboundTag — тег VLESS-inbound, к нему обращается API при добавлении пользователей.
 	InboundTag = "vless-in"
+	// XHTTPInboundTag — inbound VLESS+REALITY поверх XHTTP вместо raw TCP.
+	XHTTPInboundTag = "vless-xhttp-in"
 	// Flow — XTLS-Vision: убирает признак «TLS внутри TLS».
 	Flow = "xtls-rprx-vision"
 )
+
+// XHTTPPathFor возвращает детерминированный путь XHTTP, уникальный для каждого
+// сервера: не "/" и не шаблонный "/ray". Выводится из публичного ключа REALITY,
+// поэтому сервер и выдаваемые ссылки всегда согласованы, а перезапуск не ломает
+// уже выданные конфиги.
+func XHTTPPathFor(publicKey string) string {
+	sum := sha256.Sum256([]byte("xhttp-path:" + publicKey))
+	return "/" + hex.EncodeToString(sum[:6])
+}
 
 // privateNets — куда клиентам VPN ходить нельзя: localhost сервера (там gRPC API Xray,
 // Postgres), локальные сети датацентра, link-local (метаданные облака).
@@ -27,9 +40,10 @@ var privateNets = []string{
 
 // ServerConfig — параметры серверного конфига Xray.
 type ServerConfig struct {
-	Listen  string // адрес VLESS-inbound, обычно 0.0.0.0
-	Port    int    // обычно 443
-	APIAddr string // адрес gRPC API, только localhost: 127.0.0.1:10085
+	Listen    string // адрес VLESS-inbound, обычно 0.0.0.0
+	Port      int    // обычно 443
+	XHTTPPort int    // дополнительный XHTTP-inbound; 0 — выключен
+	APIAddr   string // адрес gRPC API, только localhost: 127.0.0.1:10085
 	// Target — настоящий сайт с TLS 1.3 + HTTP/2, под который маскируется REALITY (host:port).
 	Target string
 	// ServerNames — допустимые SNI; клиент шлёт один из них. Пусто — хост из Target.
@@ -51,6 +65,9 @@ func (c ServerConfig) Validate() error {
 	var errs []error
 	if c.Port <= 0 || c.Port > 65535 {
 		errs = append(errs, errors.New("xray: port must be 1..65535"))
+	}
+	if c.XHTTPPort != 0 && (c.XHTTPPort < 0 || c.XHTTPPort > 65535 || c.XHTTPPort == c.Port) {
+		errs = append(errs, errors.New("xray: xhttp port must be 0 (off) or 1..65535 and differ from port"))
 	}
 	if host, port, err := net.SplitHostPort(c.Target); err != nil || host == "" || port == "" {
 		errs = append(errs, fmt.Errorf("xray: reality target %q must be host:port", c.Target))
@@ -82,6 +99,38 @@ func (c ServerConfig) JSON() ([]byte, error) {
 		listen = "0.0.0.0"
 	}
 
+	inbound := func(tag string, port int, xhttp bool) map[string]any {
+		stream := map[string]any{"network": "tcp"}
+		if xhttp {
+			stream = map[string]any{
+				"network":       "xhttp",
+				"xhttpSettings": map[string]any{"path": XHTTPPathFor(c.Identity.PublicKey()), "mode": "auto"},
+			}
+		}
+		stream["security"] = "reality"
+		stream["realitySettings"] = map[string]any{
+			"show":        false,
+			"target":      c.Target,
+			"xver":        0,
+			"serverNames": c.serverNames(),
+			"privateKey":  c.Identity.PrivateKeyString(),
+			"shortIds":    []string{c.Identity.ShortID},
+		}
+		return map[string]any{
+			"tag":            tag,
+			"listen":         listen,
+			"port":           port,
+			"protocol":       "vless",
+			"settings":       map[string]any{"clients": []any{}, "decryption": "none"},
+			"streamSettings": stream,
+			"sniffing":       map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}},
+		}
+	}
+	inbounds := []any{inbound(InboundTag, c.Port, false)}
+	if c.XHTTPPort != 0 {
+		inbounds = append(inbounds, inbound(XHTTPInboundTag, c.XHTTPPort, true))
+	}
+
 	cfg := map[string]any{
 		// access: none — не пишем, куда ходят пользователи.
 		"log": map[string]any{"loglevel": logLevel, "access": "none", "dnsLog": false},
@@ -96,26 +145,7 @@ func (c ServerConfig) JSON() ([]byte, error) {
 				"0": map[string]any{"statsUserUplink": true, "statsUserDownlink": true},
 			},
 		},
-		"inbounds": []any{map[string]any{
-			"tag":      InboundTag,
-			"listen":   listen,
-			"port":     c.Port,
-			"protocol": "vless",
-			"settings": map[string]any{"clients": []any{}, "decryption": "none"},
-			"streamSettings": map[string]any{
-				"network":  "tcp",
-				"security": "reality",
-				"realitySettings": map[string]any{
-					"show":        false,
-					"target":      c.Target,
-					"xver":        0,
-					"serverNames": c.serverNames(),
-					"privateKey":  c.Identity.PrivateKeyString(),
-					"shortIds":    []string{c.Identity.ShortID},
-				},
-			},
-			"sniffing": map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}},
-		}},
+		"inbounds": inbounds,
 		"outbounds": []any{
 			map[string]any{"tag": "direct", "protocol": "freedom"},
 			map[string]any{"tag": "block", "protocol": "blackhole"},
@@ -155,7 +185,8 @@ func WriteConfig(path string, c ServerConfig) error {
 type LinkParams struct {
 	Host        string // публичный адрес сервера
 	Port        int
-	PublicKey   string // Identity.PublicKey()
+	XHTTPPort   int      // дополнительный XHTTP-inbound; 0 — ссылок нет
+	PublicKey   string   // Identity.PublicKey()
 	ShortID     string
 	SNIs        []string // ServerNames: по ссылке на каждый, клиент пробует их по очереди
 	Fingerprint string   // uTLS-отпечаток клиента: chrome, firefox, safari...
@@ -164,29 +195,44 @@ type LinkParams struct {
 
 // Links возвращает ссылки для импорта в клиент (v2rayN, Hiddify, AmneziaVPN, v2rayNG, Streisand),
 // по одной на каждый SNI: если провайдер режет один, клиент возьмёт следующий.
+// При включённом XHTTPPort добавляет такие же ссылки поверх XHTTP: первая ссылка
+// всегда обычная TCP, чтобы не ломать клиенты без поддержки xhttp.
 func (p LinkParams) Links(uuid, name string) []string {
 	if p.Label != "" {
 		name = p.Label + " · " + name
 	}
-	links := make([]string, len(p.SNIs))
-	for i, sni := range p.SNIs {
-		tag := name
-		if i > 0 {
-			tag += " · " + sni
+	type variant struct {
+		suffix string
+		port   int
+		query  string
+	}
+	variants := []variant{{"", p.Port, "encryption=none&flow=" + Flow + "&type=tcp"}}
+	if p.XHTTPPort != 0 {
+		// Vision работает только поверх raw TCP, поэтому для xhttp flow не добавляем.
+		variants = append(variants, variant{
+			" · XHTTP", p.XHTTPPort,
+			"encryption=none&type=xhttp&path=" + url.QueryEscape(XHTTPPathFor(p.PublicKey)) + "&mode=auto",
+		})
+	}
+	var links []string
+	for _, v := range variants {
+		for i, sni := range p.SNIs {
+			tag := name + v.suffix
+			if i > 0 {
+				tag += " · " + sni
+			}
+			links = append(links, p.link(uuid, tag, sni, v.port, v.query))
 		}
-		links[i] = p.link(uuid, tag, sni)
 	}
 	return links
 }
 
-func (p LinkParams) link(uuid, name, sni string) string {
-	q := "encryption=none" +
-		"&flow=" + Flow +
+func (p LinkParams) link(uuid, name, sni string, port int, query string) string {
+	q := query +
 		"&security=reality" +
 		"&sni=" + url.QueryEscape(sni) +
 		"&fp=" + url.QueryEscape(p.Fingerprint) +
 		"&pbk=" + url.QueryEscape(p.PublicKey) +
-		"&sid=" + url.QueryEscape(p.ShortID) +
-		"&type=tcp"
-	return "vless://" + uuid + "@" + net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) + "?" + q + "#" + url.PathEscape(name)
+		"&sid=" + url.QueryEscape(p.ShortID)
+	return "vless://" + uuid + "@" + net.JoinHostPort(p.Host, strconv.Itoa(port)) + "?" + q + "#" + url.PathEscape(name)
 }

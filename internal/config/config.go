@@ -31,6 +31,9 @@ type Xray struct {
 	ConfigPath string `yaml:"config_path" env:"XRAY_CONFIG_PATH" env-default:"xray/config.json"`
 	Listen     string `yaml:"listen" env:"XRAY_LISTEN" env-default:"0.0.0.0"`
 	Port       int    `yaml:"port" env:"XRAY_PORT" env-default:"443"`
+	// XHTTPPort — дополнительный inbound VLESS+REALITY поверх XHTTP; 0 — выключен.
+	// Путь XHTTP детерминированно выводится из публичного ключа REALITY (у каждого сервера свой).
+	XHTTPPort int `yaml:"xhttp_port" env:"XRAY_XHTTP_PORT"`
 	// APIAddr — gRPC API Xray. Только localhost: API даёт полный контроль над сервером.
 	APIAddr string `yaml:"api_addr" env:"XRAY_API_ADDR" env-default:"127.0.0.1:10085"`
 	// RealityTarget — настоящий иностранный сайт с TLS 1.3 и HTTP/2, под который маскируемся.
@@ -97,9 +100,9 @@ type AWG struct {
 	Endpoint string `yaml:"endpoint" env:"AWG_ENDPOINT"`
 	Verbose  bool   `yaml:"verbose" env:"AWG_VERBOSE"`
 	// I1 — пакет-"подпись" AmneziaWG, который отправитель шлёт перед handshake (теги amneziawg-go).
-	// По умолчанию похож на QUIC Initial. Нужен только отправителю, поэтому смена не ломает
-	// уже выданные конфиги: новое значение получат только заново скачанные.
-	I1 string `yaml:"i1" env:"AWG_I1" env-default:"<b 0xc00000000108><r 8><b 0x000044d0><r 1232>"`
+	// По умолчанию ПУСТО: дефолт AmneziaVPN (QUIC Initial) распознаётся фильтром.
+	// Нужен только отправителю, поэтому смена не ломает уже выданные конфиги.
+	I1 string `yaml:"i1" env:"AWG_I1"`
 
 	Client Client `yaml:"client"`
 }
@@ -109,8 +112,9 @@ type Client struct {
 	DNS        []string `yaml:"dns" env:"AWG_CLIENT_DNS" env-separator:"," env-default:"1.1.1.1,8.8.8.8"`
 	MTU        int      `yaml:"mtu" env:"AWG_CLIENT_MTU" env-default:"1280"`
 	AllowedIPs []string `yaml:"allowed_ips" env:"AWG_CLIENT_ALLOWED_IPS" env-separator:"," env-default:"0.0.0.0/0,::/0"`
-	// Keepalive — число секунд или диапазон: в AWG 3 клиент выбирает интервал случайно, как в AmneziaVPN.
-	Keepalive string `yaml:"keepalive" env:"AWG_CLIENT_KEEPALIVE" env-default:"25-35"`
+	// Keepalive — число секунд или диапазон: в AWG 3 клиент выбирает интервал случайно.
+	// Не оставляйте дефолт AmneziaVPN 25-35 на всех серверах: меняйте на свой диапазон.
+	Keepalive string `yaml:"keepalive" env:"AWG_CLIENT_KEEPALIVE" env-default:"18-43"`
 }
 
 // Load читает YAML (путь из аргумента или CONFIG_PATH), переменные окружения имеют приоритет.
@@ -145,6 +149,9 @@ func (c *Config) validate() error {
 	}
 	if c.Xray.Port <= 0 || c.Xray.Port > 65535 {
 		errs = append(errs, errors.New("xray.port must be 1..65535"))
+	}
+	if c.Xray.XHTTPPort != 0 && (c.Xray.XHTTPPort < 0 || c.Xray.XHTTPPort > 65535 || c.Xray.XHTTPPort == c.Xray.Port) {
+		errs = append(errs, errors.New("xray.xhttp_port must be 0 (off) or 1..65535 and differ from xray.port"))
 	}
 	if c.AWG.Endpoint != "" {
 		if _, _, err := c.XrayEndpoint(); err != nil {
